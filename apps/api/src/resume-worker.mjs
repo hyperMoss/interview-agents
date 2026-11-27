@@ -1,12 +1,10 @@
-import { PDFParse } from 'pdf-parse';
-import mammoth from 'mammoth';
-
 let input='';for await(const chunk of process.stdin)input+=chunk;
 try{
   const {filename,bytes}=JSON.parse(input);const data=Buffer.from(bytes,'base64');const warnings=[];
   let text;
   if(/\.pdf$/i.test(filename)){
     if(data.subarray(0,5).toString()!=='%PDF-')throw new Error('invalid format');
+    const { PDFParse } = await import('pdf-parse');
     const parser=new PDFParse({data});try{const result=await parser.getText({first:20});text=result.text;if(result.total>20)warnings.push('仅提取前 20 页，请检查是否缺少重要经历。');}finally{await parser.destroy();}
   }else if(/\.docx$/i.test(filename)){
     if(data.readUInt32LE(0)!==0x04034b50)throw new Error('invalid format');
@@ -19,6 +17,7 @@ try{
       offset+=45+nameLength+extraLength+commentLength;
     }
     if(!document)throw new Error('invalid document');
+    const { default: mammoth } = await import('mammoth');
     text=(await mammoth.extractRawText({buffer:data})).value;
   }else text=new TextDecoder('utf-8',{fatal:true}).decode(data);
   text=text.replace(/\u0000/g,'').trim();if(text.length<20)throw new Error('no useful text');

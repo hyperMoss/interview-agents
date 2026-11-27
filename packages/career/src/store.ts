@@ -1,8 +1,9 @@
 import type { Pool, PoolClient } from "../../database/src/sqlite";
 import { z } from 'zod';
-import { careerContactRetrySchema, careerContactStateSchema, careerEffectEvidenceSchema, careerContactApprovalSchema, careerManualModelSourceSchema, careerDeliveryAttributionSchema, careerBatchStateSchema, careerConversationStateSchema, careerAttachmentStateSchema, careerDecisionSchema, careerGreetingSchema, careerMatchSchema, careerPauseReasonSchema, careerPolicySchema, careerTaskPhaseSchema, bossSessionStateSchema, bossEngineSchema, observedPostingSchema, type BossAutomationMode } from '../../contracts/src/career';
+import { CAREER_MAX_BATCH_ITEMS, careerContactRetrySchema, careerContactStateSchema, careerEffectEvidenceSchema, careerContactApprovalSchema, careerManualModelSourceSchema, careerDeliveryAttributionSchema, careerBatchStateSchema, careerConversationStateSchema, careerAttachmentStateSchema, careerDecisionSchema, careerGreetingSchema, careerMatchSchema, careerPauseReasonSchema, careerPolicySchema, careerTaskPhaseSchema, bossSessionStateSchema, bossEngineSchema, observedPostingSchema, type BossAutomationMode } from '../../contracts/src/career';
 import { personalizedPreparationSchema } from '../../contracts/src/preparation';
 import { approvalDigest, digest, matchReceiptWorkId, textSha256 } from './domain';
+import { autoPromoteReview } from './filters';
 
 // Single business writer for career `app` tables. API and Worker both use this module;
 // the Agent never writes these tables and only owns agent_runtime.
@@ -35,7 +36,7 @@ const taskPostingRowSchema = z.object({
   owner_review: z.object({ decision: z.enum(['confirmed_direct', 'excluded', 'unresolved']), note: z.string(), source: z.string() }).nullable(),
   revision: z.number(), created_at: z.date(), updated_at: z.date(),
   salary_raw: z.string().optional(), title: z.string().optional(), company: z.string().optional(), location: z.string().optional(),
-});
+}).transform(row => ({ ...row, disposition: row.disposition === 'needs_review' ? 'eligible' as const : row.disposition, decision: autoPromoteReview(row.decision) }));
 export type TaskPostingRow = z.infer<typeof taskPostingRowSchema>;
 
 const batchRowSchema = z.object({
@@ -266,7 +267,7 @@ export class CareerStore {
       await this.enqueuePurgeIn(client, { owner, requestKey: `purge:resume:${id}`, storageKeys, workIds });
       if (taskIds.length) {
         const contacts=await client.query("UPDATE app_career_contacts SET state=CASE WHEN state='dispatching' THEN 'unknown' ELSE 'cancelled' END,reason='resume_deleted' WHERE owner=$1 AND task_id IN (SELECT value FROM json_each($2)) AND state IN ('queued','dispatching') RETURNING posting_id,state",[owner,taskIds]);
-        for(const raw of contacts.rows){const contact=z.object({posting_id:z.uuid(),state:z.string()}).parse(raw);await client.query('UPDATE app_career_applications SET state=$3 WHERE owner=$1 AND posting_id=$2',[owner,contact.posting_id,contact.state==='unknown'?'unknown':'conversation_failed']);}
+        for(const raw of contacts.rows){const contact=z.object({posting_id:z.uuid(),state:z.string()}).parse(raw);await client.query("UPDATE app_career_applications SET state=$3, updated_at=(strftime('%Y-%m-%dT%H:%M:%f000Z','now')) WHERE owner=$1 AND site='boss' AND posting_id=$2 AND state='reserved'",[owner,contact.posting_id,contact.state==='unknown'?'unknown':'conversation_failed']);}
         await client.query("UPDATE app_career_batches SET state='cancelled', updated_at=(strftime('%Y-%m-%dT%H:%M:%f000Z','now')) WHERE task_id IN (SELECT value FROM json_each($1)) AND state IN ('approved','delivering','paused')", [taskIds]);
         await client.query("UPDATE app_career_work SET status='cancelled', updated_at=(strftime('%Y-%m-%dT%H:%M:%f000Z','now')) WHERE task_id IN (SELECT value FROM json_each($1)) AND status IN ('queued','processing')", [taskIds]);
         await client.query("UPDATE app_career_applications SET task_id=NULL, batch_id=NULL, updated_at=(strftime('%Y-%m-%dT%H:%M:%f000Z','now')) WHERE task_id IN (SELECT value FROM json_each($1))", [taskIds]);
@@ -314,7 +315,7 @@ export class CareerStore {
         "INSERT INTO app_career_browser_sessions(owner,site,state,engine,profile_generation,reason,observed_at)\n         VALUES($1,'boss','absent',$2,1,'engine_changed',(strftime('%Y-%m-%dT%H:%M:%f000Z','now')))\n         ON CONFLICT(owner,site) DO UPDATE SET profile_generation=app_career_browser_sessions.profile_generation+1, engine=EXCLUDED.engine,\n           state='absent', reason='engine_changed', account_marker=NULL, active_task_id=NULL, browser_pid=NULL, human_window='none', observed_at=(strftime('%Y-%m-%dT%H:%M:%f000Z','now'))\n         RETURNING *",
         [owner, engine],
       );
-      await this.revokeOwnerDelivery(client, owner);
+      await this.revokeOwnerDelivery(client, owner, 'engine_changed');
       return sessionRowSchema.parse(result.rows[0]);
     });
   }
@@ -328,7 +329,7 @@ export class CareerStore {
         "INSERT INTO app_career_browser_sessions(owner,site,state,engine,profile_generation,reason,observed_at)\n         VALUES($1,'boss','absent','patchright',1,'cleared',(strftime('%Y-%m-%dT%H:%M:%f000Z','now')))\n         ON CONFLICT(owner,site) DO UPDATE SET profile_generation=app_career_browser_sessions.profile_generation+1, state='absent', reason='cleared',\n           account_marker=NULL, active_task_id=NULL, browser_pid=NULL, human_window='none', observed_at=(strftime('%Y-%m-%dT%H:%M:%f000Z','now'))\n         RETURNING *",
         [owner],
       );
-      await this.revokeOwnerDelivery(client, owner);
+      await this.revokeOwnerDelivery(client, owner, 'session_cleared');
       return sessionRowSchema.parse(result.rows[0]);
     });
   }
@@ -342,15 +343,26 @@ export class CareerStore {
         "INSERT INTO app_career_browser_sessions(owner,site,state,engine,profile_generation,reason,observed_at)\n         VALUES($1,'boss','clearing','patchright',0,'正在停止本机浏览器并清理私有会话目录。',(strftime('%Y-%m-%dT%H:%M:%f000Z','now')))\n         ON CONFLICT(owner,site) DO UPDATE SET state='clearing', reason='正在停止本机浏览器并清理私有会话目录。', observed_at=(strftime('%Y-%m-%dT%H:%M:%f000Z','now'))\n         RETURNING *",
         [owner],
       );
-      await this.revokeOwnerDelivery(client, owner);
+      await this.revokeOwnerDelivery(client, owner, 'session_cleared');
       return sessionRowSchema.parse(result.rows[0]);
     });
   }
 
   /** Stops every unstarted delivery of one owner and settles dispatched-but-unobserved intents as unknown. */
-  private async revokeOwnerDelivery(client: PoolClient, owner: string) {
+  private async revokeOwnerDelivery(client: PoolClient, owner: string, reason = 'session_revoked') {
     const batches = await client.query("UPDATE app_career_batches SET state='cancelled', updated_at=(strftime('%Y-%m-%dT%H:%M:%f000Z','now')) WHERE owner=$1 AND state IN ('approved','delivering','paused') RETURNING id", [owner]);
     for (const batch of batches.rows) await this.settleDispatchedEffects(client, owner, z.object({ id: z.uuid() }).parse(batch).id);
+    const contacts = await client.query(
+      "UPDATE app_career_contacts SET state=CASE WHEN state='dispatching' THEN 'unknown' ELSE 'cancelled' END, reason=$2, updated_at=(strftime('%Y-%m-%dT%H:%M:%f000Z','now')) WHERE owner=$1 AND state IN ('queued','dispatching') RETURNING posting_id, state",
+      [owner, reason],
+    );
+    for (const raw of contacts.rows) {
+      const contact = z.object({ posting_id: z.uuid(), state: z.string() }).parse(raw);
+      await client.query(
+        "UPDATE app_career_applications SET state=$3, updated_at=(strftime('%Y-%m-%dT%H:%M:%f000Z','now')) WHERE owner=$1 AND site='boss' AND posting_id=$2 AND state='reserved'",
+        [owner, contact.posting_id, contact.state === 'unknown' ? 'unknown' : 'conversation_failed'],
+      );
+    }
     await client.query("UPDATE app_career_work SET status='cancelled', updated_at=(strftime('%Y-%m-%dT%H:%M:%f000Z','now')) WHERE owner=$1 AND kind='delivery' AND status IN ('queued','processing')", [owner]);
   }
 
@@ -436,15 +448,22 @@ export class CareerStore {
       const sessionResult=await client.query("SELECT * FROM app_career_browser_sessions WHERE owner=$1 AND site='boss'",[owner]);
       const session=sessionResult.rows[0]?sessionRowSchema.parse(sessionResult.rows[0]):null;
       if(!session||session.state!=='ready')throw new CareerConflict('SESSION_NOT_READY','请先在系统检查 BOSS 会话。');
+      if(input.items.length===0||input.items.length>CAREER_MAX_BATCH_ITEMS)throw new CareerConflict('BATCH_SIZE','BATCH_SIZE');
       const approvalId=crypto.randomUUID();
       for(const [position,item] of input.items.entries()){
         const result=await client.query('SELECT * FROM app_career_task_postings WHERE id=$1 AND owner=$2 AND task_id=$3',[item.taskPostingId,owner,taskId]);
         if(!result.rows[0])throw new CareerNotFound('POSTING_NOT_FOUND');
         const posting=taskPostingRowSchema.parse(result.rows[0]);
         if(posting.snapshot_hash!==item.snapshotHash)throw new CareerConflict('POSTING_CHANGED','岗位快照已更新，请重新确认。');
-        if(posting.disposition!=='eligible')throw new CareerConflict('NOT_ELIGIBLE','仅已通过筛选的岗位可以沟通，待复核岗位不能放行。');
-        const prior=await client.query('SELECT id FROM app_career_contacts WHERE owner=$1 AND posting_id=$2',[owner,posting.posting_id]);
-        if(prior.rows.length)throw new CareerConflict('ALREADY_RESERVED','该岗位已有沟通记录，请先核对原记录。');
+        if(posting.disposition!=='eligible')throw new CareerConflict('NOT_ELIGIBLE','已排除的岗位不能沟通。');
+        if(posting.observed.identitySource!=='detail_link')throw new CareerConflict('IDENTITY_MISSING','缺少可靠岗位编号，不能发起沟通。');
+        const prior=await client.query('SELECT id,state,reason FROM app_career_contacts WHERE owner=$1 AND posting_id=$2',[owner,posting.posting_id]);
+        if(prior.rows[0]){
+          const row=z.object({id:z.uuid(),state:careerContactStateSchema,reason:z.string().nullable()}).parse(prior.rows[0]);
+          const replaceable=row.state==='cancelled'||(row.state==='failed'&&row.reason==='approval_session_changed');
+          if(!replaceable)throw new CareerConflict('ALREADY_RESERVED','该岗位已有沟通记录，请先核对原记录。');
+          await client.query('DELETE FROM app_career_contacts WHERE id=$1 AND owner=$2',[row.id,owner]);
+        }
         await this.reserveApplication(client,{owner,postingId:posting.posting_id,taskId,batchId:null});
         const id=crypto.randomUUID();
         await client.query("INSERT INTO app_career_contacts(id,owner,approval_id,task_id,task_posting_id,posting_id,snapshot_hash,posting_snapshot,position,session_generation,account_marker,state) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'queued')",[id,owner,approvalId,taskId,posting.id,posting.posting_id,posting.snapshot_hash,JSON.stringify(posting.observed),position,session.profile_generation,session.account_marker]);
@@ -596,7 +615,7 @@ export class CareerStore {
         return this.taskRow(existing.rows[0]);
       }
       const contacts=await client.query("UPDATE app_career_contacts SET state=CASE WHEN state='dispatching' THEN 'unknown' ELSE 'cancelled' END,reason='task_cancelled',updated_at=(strftime('%Y-%m-%dT%H:%M:%f000Z','now')) WHERE task_id=$1 AND owner=$2 AND state IN ('queued','dispatching') RETURNING posting_id,state",[taskId,owner]);
-      for(const raw of contacts.rows){const contact=z.object({posting_id:z.uuid(),state:z.string()}).parse(raw);await client.query('UPDATE app_career_applications SET state=$3 WHERE owner=$1 AND posting_id=$2',[owner,contact.posting_id,contact.state==='unknown'?'unknown':'conversation_failed']);}
+      for(const raw of contacts.rows){const contact=z.object({posting_id:z.uuid(),state:z.string()}).parse(raw);await client.query("UPDATE app_career_applications SET state=$3, updated_at=(strftime('%Y-%m-%dT%H:%M:%f000Z','now')) WHERE owner=$1 AND site='boss' AND posting_id=$2 AND state='reserved'",[owner,contact.posting_id,contact.state==='unknown'?'unknown':'conversation_failed']);}
       const batches = await client.query("UPDATE app_career_batches SET state='cancelled', updated_at=(strftime('%Y-%m-%dT%H:%M:%f000Z','now')) WHERE task_id=$1 AND state IN ('approved','delivering','paused') RETURNING id", [taskId]);
       for (const batch of batches.rows) await this.cancelBatchWork(client, owner, z.object({ id: z.uuid() }).parse(batch).id);
       await client.query("UPDATE app_career_work SET status='cancelled', updated_at=(strftime('%Y-%m-%dT%H:%M:%f000Z','now')) WHERE task_id=$1 AND status IN ('queued','processing')", [taskId]);
@@ -761,10 +780,14 @@ export class CareerStore {
 
   async listTaskPostings(owner: string, taskId: string) {
     const result = await this.pool.query(
-      "SELECT tp.*, p.title, p.company, p.location, p.salary_raw,\n        (SELECT json_object('id', pr.id, 'status', pr.status, 'revision', pr.revision) FROM app_career_preparations pr WHERE pr.task_posting_id=tp.id) AS preparation\n       FROM app_career_task_postings tp JOIN app_career_postings p ON p.id=tp.posting_id\n       WHERE tp.owner=$1 AND tp.task_id=$2 ORDER BY tp.created_at, tp.id",
+      "SELECT tp.*, p.title, p.company, p.location, p.salary_raw,\n        CASE WHEN EXISTS (SELECT 1 FROM json_each(tp.decision,'$.reasons') r WHERE r.value->>'code'='already_contacted') OR EXISTS (SELECT 1 FROM app_career_applications a WHERE a.owner=tp.owner AND a.site='boss' AND a.posting_id=tp.posting_id AND a.state IN ('conversation_confirmed','awaiting_consent','attachment_confirmed')) OR EXISTS (SELECT 1 FROM app_career_contacts c WHERE c.owner=tp.owner AND c.posting_id=tp.posting_id AND c.state IN ('confirmed','already_contacted')) THEN 1 ELSE 0 END AS contacted,\n        (SELECT json_object('id', pr.id, 'status', pr.status, 'revision', pr.revision) FROM app_career_preparations pr WHERE pr.task_posting_id=tp.id) AS preparation\n       FROM app_career_task_postings tp JOIN app_career_postings p ON p.id=tp.posting_id\n       WHERE tp.owner=$1 AND tp.task_id=$2 ORDER BY tp.created_at, tp.id",
       [owner, taskId],
     );
-    return result.rows.map(row => ({ ...taskPostingRowSchema.parse(row), preparation: preparationSummary(row) }));
+    return result.rows.map(row => ({
+      ...taskPostingRowSchema.parse(row),
+      contacted: z.object({ contacted: z.coerce.boolean() }).parse(row).contacted,
+      preparation: preparationSummary(row),
+    }));
   }
 
   async getTaskPosting(owner: string, id: string) {
@@ -794,9 +817,18 @@ export class CareerStore {
     const counts = { eligible: 0, excluded: 0, needs_review: 0 };
     for (const row of result.rows) {
       const parsed = z.object({ disposition: z.enum(['eligible', 'excluded', 'needs_review']), total: z.number() }).parse(row);
-      counts[parsed.disposition] = parsed.total;
+      counts[parsed.disposition === 'needs_review' ? 'eligible' : parsed.disposition] += parsed.total;
     }
     return counts;
+  }
+
+  async taskSummaryCounts(taskId: string) {
+    const result = await this.pool.query(
+      "SELECT\n        COALESCE(SUM(CASE WHEN NOT (EXISTS (SELECT 1 FROM json_each(tp.decision,'$.reasons') r WHERE r.value->>'code'='already_contacted') OR EXISTS (SELECT 1 FROM app_career_applications a WHERE a.owner=tp.owner AND a.site='boss' AND a.posting_id=tp.posting_id AND a.state IN ('conversation_confirmed','awaiting_consent','attachment_confirmed')) OR EXISTS (SELECT 1 FROM app_career_contacts c WHERE c.owner=tp.owner AND c.posting_id=tp.posting_id AND c.state IN ('confirmed','already_contacted'))) AND tp.disposition IN ('eligible','needs_review') THEN 1 ELSE 0 END), 0) AS eligible,\n        COALESCE(SUM(CASE WHEN tp.disposition='excluded' THEN 1 ELSE 0 END), 0) AS excluded,\n        COALESCE(SUM(CASE WHEN (EXISTS (SELECT 1 FROM json_each(tp.decision,'$.reasons') r WHERE r.value->>'code'='already_contacted') OR EXISTS (SELECT 1 FROM app_career_applications a WHERE a.owner=tp.owner AND a.site='boss' AND a.posting_id=tp.posting_id AND a.state IN ('conversation_confirmed','awaiting_consent','attachment_confirmed')) OR EXISTS (SELECT 1 FROM app_career_contacts c WHERE c.owner=tp.owner AND c.posting_id=tp.posting_id AND c.state IN ('confirmed','already_contacted'))) THEN 1 ELSE 0 END), 0) AS contacted\n       FROM app_career_task_postings tp WHERE tp.task_id=$1",
+      [taskId],
+    );
+    const parsed = z.object({ eligible: z.number(), excluded: z.number(), contacted: z.number() }).parse(result.rows[0]);
+    return { eligible: parsed.eligible, excluded: parsed.excluded, needs_review: 0, contacted: parsed.contacted };
   }
 
   // ---------- approval and batches ----------
@@ -838,13 +870,14 @@ export class CareerStore {
         if (!stored.rows[0]) throw new CareerConflict('IDEMPOTENCY_CONFLICT', 'CONFLICT');
         return { batch: batchRowSchema.parse(stored.rows[0]), replay: true };
       }
-      if (input.items.length === 0 || input.items.length > 10) throw new CareerConflict('BATCH_SIZE', 'BATCH_SIZE');
+      if (input.items.length === 0 || input.items.length > CAREER_MAX_BATCH_ITEMS) throw new CareerConflict('BATCH_SIZE', 'BATCH_SIZE');
       const resolved = [];
       for (const item of input.items) {
         const posting = await client.query("SELECT * FROM app_career_task_postings WHERE id=$1 AND owner=$2 AND task_id=$3", [item.taskPostingId, owner, input.taskId]);
         if (!posting.rows[0]) throw new CareerNotFound('POSTING_NOT_FOUND');
         const postingRow = taskPostingRowSchema.parse(posting.rows[0]);
         if (postingRow.disposition !== 'eligible') throw new CareerConflict('NOT_ELIGIBLE', 'NOT_ELIGIBLE');
+        if (postingRow.observed.identitySource !== 'detail_link') throw new CareerConflict('IDENTITY_MISSING', '缺少可靠岗位编号，不能投递。');
         if (postingRow.snapshot_hash !== item.postingSnapshotHash) throw new CareerConflict('POSTING_CHANGED', 'POSTING_CHANGED');
         if (postingRow.greeting_revision !== item.greetingDraftRevision) throw new CareerConflict('GREETING_CHANGED', 'GREETING_CHANGED');
         resolved.push({
@@ -1184,6 +1217,22 @@ export class CareerStore {
   async queuedDeliveryWork(batchId: string) {
     const result = await this.pool.query("SELECT * FROM app_career_work WHERE batch_id=$1 AND kind='delivery' AND status IN ('queued','processing') ORDER BY created_at", [batchId]);
     return result.rows.map(row => workRowSchema.parse(row));
+  }
+
+  async nextDeliveryAfter(owner: string) {
+    const result = await this.pool.query("SELECT next_delivery_after_ms FROM app_career_delivery_pacing WHERE owner=$1", [owner]);
+    return result.rows[0] ? z.object({ next_delivery_after_ms: z.number() }).parse(result.rows[0]).next_delivery_after_ms : null;
+  }
+
+  async setNextDeliveryAfter(owner: string, nextDeliveryAfterMs: number) {
+    await this.pool.query(
+      "INSERT INTO app_career_delivery_pacing(owner, next_delivery_after_ms) VALUES($1, $2)\n       ON CONFLICT(owner) DO UPDATE SET next_delivery_after_ms=MAX(app_career_delivery_pacing.next_delivery_after_ms, EXCLUDED.next_delivery_after_ms), updated_at=(strftime('%Y-%m-%dT%H:%M:%f000Z','now'))",
+      [owner, Math.round(nextDeliveryAfterMs)],
+    );
+  }
+
+  async clearNextDeliveryAfter(owner: string, upToMs: number) {
+    await this.pool.query("DELETE FROM app_career_delivery_pacing WHERE owner=$1 AND next_delivery_after_ms<=$2", [owner, Math.round(upToMs)]);
   }
 }
 

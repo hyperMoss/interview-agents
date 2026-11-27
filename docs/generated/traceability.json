@@ -825,5 +825,17 @@
     ],
     "acceptance": "TEST-REQ-068",
     "task": "TASK-REQ-068"
+  },
+  {
+    "requirement": "REQ-069",
+    "capabilities": [
+      "career.boss"
+    ],
+    "docs": [
+      "docs/generated/00-PROJECT-BRIEF.md",
+      "docs/generated/08-TEST-PLAN.md"
+    ],
+    "acceptance": "TEST-REQ-069",
+    "task": "TASK-REQ-069"
   }
 ]

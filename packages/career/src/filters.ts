@@ -236,9 +236,15 @@ export function evaluatePosting({ policy, posting, ownerReview, duplicate }: Pos
   }
 
   const excluded = reasons.some(reason => ['role_mismatch', 'city_mismatch', 'salary_below_minimum', 'company_blacklisted', 'employment_outsourcing', 'employment_intermediary', 'duplicate_posting', 'already_contacted', 'identity_conflict', 'owner_review_excluded'].includes(reason.code));
-  const review = reasons.some(reason => ['role_ambiguous', 'location_ambiguous', 'salary_needs_review', 'employment_unknown', 'identity_missing'].includes(reason.code));
-  const disposition = excluded ? 'excluded' : review ? 'needs_review' : 'eligible';
+  // Uncertainty remains visible in reasons; it no longer requires a manual promotion.
+  // Stable identity is checked independently at both outbound approval boundaries.
+  const disposition = excluded ? 'excluded' : 'eligible';
   return careerDecisionSchema.parse({ disposition, reasons, salary, blacklistMatches });
+}
+
+/** Apply the same automatic categorization to saved decisions without rewriting snapshots. */
+export function autoPromoteReview(decision: CareerDecision): CareerDecision {
+  return decision.disposition === 'needs_review' ? { ...decision, disposition: 'eligible' } : decision;
 }
 
 export function parsePolicy(raw: unknown): CareerPolicy {

@@ -6,7 +6,9 @@ import { CareerService } from '../apps/api/src/career';
 import { CareerConflict, type ResumeRow, type TaskRow } from '../packages/career/src/store';
 import { digest, textSha256 } from '../packages/career/src/domain';
 import { evaluatePosting } from '../packages/career/src/filters';
-import type { CareerMatch, CareerPolicy } from '../packages/contracts/src/career';
+import {
+  CAREER_MAX_BATCH_ITEMS, careerApprovalSchema, careerContactApprovalSchema, type CareerMatch, type CareerPolicy,
+} from '../packages/contracts/src/career';
 import { apiConfig } from './fixtures';
 
 const TEST_DATABASE = (process.env.SQLITE_TEST_APP_URL ?? "file:/tmp/interview-tests-app.sqlite");
@@ -133,6 +135,39 @@ suite('career command identity and posting reservation', () => {
     const command = approvalInput(task, resume, items);
     return { id: crypto.randomUUID(), taskId: task.id, ...command, items: command.items.map((item, position) => ({ id: crypto.randomUUID(), position, ...item })) };
   }
+
+  it('auto-includes saved review rows consistently without rewriting snapshots or sending', async () => {
+    const resume = await seedResume('自动归类简历');
+    const taskPolicy = policy(false);
+    const task = await seedReviewTask(resume, taskPolicy);
+    const seeded = await seedPosting(task, taskPolicy, { sitePostingId: `auto-review-${crypto.randomUUID()}`, match: null, overrides: { salaryRaw: '面议', companyProfileText: '雇佣关系未说明' } });
+    const legacy = { ...seeded.decision, disposition: 'needs_review' };
+    await pool().query("UPDATE app_career_task_postings SET disposition='needs_review',decision=$2 WHERE id=$1", [seeded.taskPostingId, JSON.stringify(legacy)]);
+    const rows = await api.listPostings(owner, task.id);
+    expect(rows[0]?.decision).toMatchObject({ disposition: 'eligible', salary: { status: 'negotiable', monthlyUpperCny: null } });
+    expect(rows[0]?.decision.reasons.map(reason => reason.code)).toEqual(expect.arrayContaining(['salary_needs_review', 'employment_unknown']));
+    expect(rows[0]?.snapshotHash).toBe(seeded.snapshotHash);
+    expect(rows[0]?.revision).toBe(0);
+    expect(await store().dispositionCounts(task.id)).toEqual({ eligible: 1, needs_review: 0, excluded: 0 });
+    expect((await api.getTask(owner, task.id)).shortlistCount).toBe(1);
+    expect(await api.listPostings(`${owner}-other`, task.id).catch(() => null)).toBeNull();
+    expect(await store().batchesForTask(task.id)).toHaveLength(0);
+    const approval = storeApproval(task, resume, [{ taskPostingId: seeded.taskPostingId, postingSnapshotHash: seeded.snapshotHash, greetingDraftRevision: 0 }]);
+    await expect(store().approve(owner, approval)).resolves.toMatchObject({ replay: false });
+  });
+
+  it('blocks both outbound approvals for an auto-included row without stable identity', async () => {
+    const resume = await seedResume('编号门禁简历');
+    const taskPolicy = policy(false);
+    const task = await seedReviewTask(resume, taskPolicy);
+    const seeded = await seedPosting(task, taskPolicy, { sitePostingId: `missing-id-${crypto.randomUUID()}`, match: null });
+    await pool().query("UPDATE app_career_task_postings SET observed=json_set(observed,'$.identitySource','missing') WHERE id=$1", [seeded.taskPostingId]);
+    expect((await api.listPostings(owner, task.id))[0]?.decision.disposition).toBe('eligible');
+    const approval = storeApproval(task, resume, [{ taskPostingId: seeded.taskPostingId, postingSnapshotHash: seeded.snapshotHash, greetingDraftRevision: 0 }]);
+    await expectConflict(store().approve(owner, approval), 'IDENTITY_MISSING');
+    await expectConflict(store().approveContacts(owner, task.id, { requestId: crypto.randomUUID(), expectedTaskRevision: task.revision, items: [{ taskPostingId: seeded.taskPostingId, snapshotHash: seeded.snapshotHash }] }), 'IDENTITY_MISSING');
+    expect(await store().batchesForTask(task.id)).toHaveLength(0);
+  });
 
   it('keeps an explicit outsourcing exclusion through owner review and the approval boundary', async () => {
     const resume = await seedResume('外包复核简历');
@@ -267,5 +302,63 @@ suite('career command identity and posting reservation', () => {
     const retried = await store().approve(owner, storeApproval(task, resume, [{ taskPostingId: seeded.taskPostingId, postingSnapshotHash: seeded.snapshotHash, greetingDraftRevision: 0 }]));
     expect(retried.batch.id).not.toBe(approved.batch.id);
     expect(await store().batchesForTask(task.id)).toHaveLength(2);
+  }, 60000);
+
+  it('allows approving more than 10 postings up to CAREER_MAX_BATCH_ITEMS (30) and rejects 31', async () => {
+    expect(CAREER_MAX_BATCH_ITEMS).toBe(30);
+    const resume = await seedResume('批量上限简历');
+    const taskPolicy = policy(false);
+    const batchTask = await seedReviewTask(resume, taskPolicy);
+    const batchPostings = await Promise.all(
+      Array.from({ length: 12 }, (_, index) => seedPosting(batchTask, taskPolicy, { sitePostingId: `fixture-batch-${index + 1}`, match: null })),
+    );
+    const batchResult = await store().approve(
+      owner,
+      storeApproval(batchTask, resume, batchPostings.map(item => ({ taskPostingId: item.taskPostingId, postingSnapshotHash: item.snapshotHash, greetingDraftRevision: 0 }))),
+    );
+    expect(batchResult.replay).toBe(false);
+    expect(await store().batchItems(owner, batchResult.batch.id)).toHaveLength(12);
+
+    const contactTask = await seedReviewTask(resume, taskPolicy);
+    const contactPostings = await Promise.all(
+      Array.from({ length: 12 }, (_, index) => seedPosting(contactTask, taskPolicy, { sitePostingId: `fixture-contact-${index + 1}`, match: null })),
+    );
+    const contactApprovalId = await store().approveContacts(owner, contactTask.id, {
+      requestId: crypto.randomUUID(),
+      expectedTaskRevision: contactTask.revision,
+      items: contactPostings.map(item => ({ taskPostingId: item.taskPostingId, snapshotHash: item.snapshotHash })),
+    });
+    expect((await store().contacts(owner, contactTask.id)).filter(item => item.approval_id === contactApprovalId)).toHaveLength(12);
+
+    const overItems = Array.from({ length: CAREER_MAX_BATCH_ITEMS + 1 }, () => ({
+      taskPostingId: crypto.randomUUID(),
+      postingSnapshotHash: 'a'.repeat(64),
+      greetingDraftRevision: 0,
+      finalGreeting: greeting,
+    }));
+    expect(careerApprovalSchema.safeParse({
+      requestId: crypto.randomUUID(),
+      expectedTaskRevision: batchTask.revision,
+      resumeVersionId: resume.id,
+      items: overItems,
+    }).success).toBe(false);
+    expect(careerContactApprovalSchema.safeParse({
+      requestId: crypto.randomUUID(),
+      expectedTaskRevision: contactTask.revision,
+      items: overItems.map(item => ({ taskPostingId: item.taskPostingId, snapshotHash: item.postingSnapshotHash })),
+    }).success).toBe(false);
+
+    await expectConflict(
+      store().approve(owner, storeApproval(batchTask, resume, overItems.map(({ taskPostingId, postingSnapshotHash, greetingDraftRevision }) => ({ taskPostingId, postingSnapshotHash, greetingDraftRevision })))),
+      'BATCH_SIZE',
+    );
+    await expectConflict(
+      store().approveContacts(owner, contactTask.id, {
+        requestId: crypto.randomUUID(),
+        expectedTaskRevision: contactTask.revision,
+        items: overItems.map(item => ({ taskPostingId: item.taskPostingId, snapshotHash: item.postingSnapshotHash })),
+      }),
+      'BATCH_SIZE',
+    );
   }, 60000);
 });

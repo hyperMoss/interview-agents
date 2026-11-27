@@ -148,7 +148,7 @@ describe('native SQLite persistence',()=>{
     }finally{await service.close();}
   });
 
-  it('freezes contact-only approval without a resume, rejects pending jobs and preserves unknown on cancellation',async()=>{
+  it('freezes contact-only approval without a resume, rejects excluded jobs and preserves unknown on cancellation',async()=>{
     const {url,dir,pool}=await fixture();const service=new CareerService({...apiConfig(),DATABASE_URL:url,CAREER_LOCAL_DATA_DIR:dir,BOSS_AUTOMATION:'contact'});
     const owner=crypto.randomUUID();
     const policy={roleTargets:['fullstack'],cities:['广州'],salaryUpperMinCnyMonthly:18000,preferAiApplication:false,companyBlacklistKeywords:[]};
@@ -156,16 +156,18 @@ describe('native SQLite persistence',()=>{
       const created=await service.createTask(owner,{mode:'preview',requestId:crypto.randomUUID(),policy});
       await pool.query("UPDATE app_career_work SET status='completed' WHERE task_id=$1",[created.id]);await service.store.setTaskState(created.id,{phase:'review'});
       const task=await service.store.getTask(owner,created.id);if(!task)throw Error('MISSING_FIXTURE_TASK');
-      const seed=async(id:string,direct:boolean)=>{
-        const observed={site:'boss' as const,sitePostingId:id,url:`https://example.test/job_detail/${id}.html`,title:'全栈工程师',company:'合成科技',location:'广州',salaryRaw:'18-25K',jdText:'开发 React 与 NestJS 全栈应用，负责测试与部署。',companyProfileText:direct?'公司直招':'未说明雇佣关系',identitySource:'detail_link' as const,nativeFilterEvidence:{searchKey:'fixture',controls:[{label:'city',selected:'广州',url:'https://example.test'}]}};
+      const seed=async(id:string,companyProfileText:string)=>{
+        const observed={site:'boss' as const,sitePostingId:id,url:`https://example.test/job_detail/${id}.html`,title:'全栈工程师',company:'合成科技',location:'广州',salaryRaw:'18-25K',jdText:'开发 React 与 NestJS 全栈应用，负责测试与部署。',companyProfileText,identitySource:'detail_link' as const,nativeFilterEvidence:{searchKey:'fixture',controls:[{label:'city',selected:'广州',url:'https://example.test'}]}};
         const postingId=await service.store.upsertPosting(owner,observed),idLocal=crypto.randomUUID();const decision=evaluatePosting({policy:task.policy,posting:observed});
         await service.store.upsertTaskPosting(owner,{id:idLocal,taskId:task.id,postingId,observed,snapshotHash:digest(observed),disposition:decision.disposition,decision,match:null,greeting:null,existingRevision:null});
-        return{id:idLocal,postingId,hash:digest(observed)};
+        return{id:idLocal,postingId,hash:digest(observed),disposition:decision.disposition};
       };
-      const eligible=await seed('eligible-contact',true),pending=await seed('pending-contact',false);
+      const eligible=await seed('eligible-contact','公司直招'),unknownEmployment=await seed('unknown-employment-contact','未说明雇佣关系'),excluded=await seed('excluded-contact','长期驻场人力外包');
+      expect(unknownEmployment.disposition).toBe('eligible');
+      expect(excluded.disposition).toBe('excluded');
       await service.store.writeSession(owner,{state:'ready',engine:'patchright',accountMarker:null,reason:null});
       const command={requestId:crypto.randomUUID(),expectedTaskRevision:task.revision,items:[{taskPostingId:eligible.id,snapshotHash:eligible.hash}]};
-      await expect(service.approveContacts(owner,task.id,{...command,items:[{taskPostingId:pending.id,snapshotHash:pending.hash}]})).rejects.toThrow('仅已通过筛选');
+      await expect(service.approveContacts(owner,task.id,{...command,items:[{taskPostingId:excluded.id,snapshotHash:excluded.hash}]})).rejects.toThrow('已排除的岗位不能沟通');
       await expect(service.approveContacts(crypto.randomUUID(),task.id,command)).rejects.toThrow('TASK_NOT_FOUND');
       await expect(service.approveContacts(owner,task.id,{...command,items:[{taskPostingId:eligible.id,snapshotHash:'f'.repeat(64)}]})).rejects.toThrow('岗位快照已更新');
       const approved=await service.approveContacts(owner,task.id,command);expect(approved.contacts).toHaveLength(1);expect(approved.contacts[0]?.mode).toBe('site_preset');

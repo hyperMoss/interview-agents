@@ -586,6 +586,7 @@ export class BossBrowser {
           void this.closeBrowser().catch(() => {});
         },
       });
+      this.ownershipLost = false;
     } catch {
       throw new BrowserUnavailable('SESSION_OWNERSHIP', 'Another actor holds this private browser profile; automation stays paused until it is released.');
     }
@@ -1888,9 +1889,7 @@ export class BossBrowser {
     if (!this.ownedForPolling()) return false;
     await this.requireActable(page, stage);
     if (!guard) return true;
-    if (await guard.stillAllowed()) return true;
-    await this.closeBrowser().catch(() => {});
-    return false;
+    return guard.stillAllowed();
   }
 
   /** Only login/verification/restriction blocks an interaction; other pages need no nav marker. */

@@ -23,8 +23,10 @@ export const careerPolicySchema = z.strictObject({
 export type CareerPolicy = z.infer<typeof careerPolicySchema>;
 // Server-enforced bounds of one manually started local task.
 export const CAREER_MAX_POSTINGS = 30;
-export const CAREER_MAX_BATCH_ITEMS = 10;
+export const CAREER_MAX_BATCH_ITEMS = CAREER_MAX_POSTINGS;
 export const CAREER_PREPARATION_QUESTIONS = 10;
+export const CAREER_DELIVERY_DELAY_MIN_MS = 1000;
+export const CAREER_DELIVERY_DELAY_MAX_MS = 8000;
 
 export const careerSourceFieldSchema = z.enum(['title', 'company', 'location', 'salary', 'jd', 'employment', 'link']);
 export const careerEvidenceSchema = z.strictObject({

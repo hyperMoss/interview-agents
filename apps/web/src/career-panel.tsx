@@ -27,7 +27,7 @@ import type { roleFamilySchema } from '../../../packages/contracts/src/bank';
 import { api, ApiError, type CareerPreparationView } from './api';
 import {
   actionLabels, approvalBlockers, approvalItems, approvalWarnings, attachmentStateLabels, batchItemActions, batchOutcome, batchStateLabels,
-  conversationStateLabels, dispositionLabels, engineLabels, fieldLabels, formatSalary, gapBasisLabel, greetingProblem, groupPostings,
+  canApprovePosting, conversationStateLabels, dispositionLabels, engineLabels, fieldLabels, formatSalary, gapBasisLabel, greetingProblem, groupPostings,
   matchCoverage, pauseLabels, phaseLabels, postingGroup, preparationStatusLabels, preparationSummary, purposeLabels, reasonLabels, sessionGuidance,
   sessionStateLabels, shortHash, taskWarning, type BatchItemAction, type CareerDisposition,
 } from './career-view';
@@ -232,7 +232,7 @@ function CareerLanding({ navigate, openModelSettings, openResumeLibrary }: {
   ].filter(Boolean);
 
   return <section className="career" aria-labelledby="career-title">
-    <div className="intro"><h1 id="career-title">本机 BOSS 求职</h1><p>用本机浏览器读取岗位、按硬条件筛选、逐条核对后由你手动批准。读取上限 {CAREER_MAX_POSTINGS} 个不同岗位，一批最多批准 {CAREER_MAX_BATCH_ITEMS} 个。</p></div>
+    <div className="intro"><h1 id="career-title">本机 BOSS 求职</h1><p>用本机浏览器读取岗位、按硬条件筛选、逐条核对后由你手动批准。读取上限 {CAREER_MAX_POSTINGS} 个不同岗位，可批量选择并批准全部可投递岗位，各岗位投递之间随机间隔 1–8 秒。</p></div>
     <BossSessionCard />
     <div className="career-card">
       <div className="form-heading"><h2>AI 个性化（可选）</h2><Button onClick={openResumeLibrary} label="打开简历库" /></div>
@@ -322,14 +322,16 @@ function PostingRow({ posting, selected, onToggle, onOpen }: {
   posting: CareerTaskPostingView; selected: boolean; onToggle: (checked: boolean) => void; onOpen: () => void;
 }) {
   const group = postingGroup(posting);
+  const selectable = canApprovePosting(posting);
   return <li className="career-posting-row">
-    {posting.decision.disposition === 'eligible' && group === 'eligible'
+    {selectable
       ? <CheckboxInput isLabelHidden label={`选择 ${posting.observed.company} ${posting.observed.title}`} value={selected} onChange={checked => onToggle(checked)} />
       : <span className="career-row-spacer" aria-hidden="true" />}
     <button type="button" className="career-posting-open" onClick={onOpen}>
       <strong>{posting.observed.title}</strong>
       <span>{posting.observed.company} · {posting.observed.location || '地点未识别'}</span>
       <small>{posting.observed.salaryRaw} · {dispositionLabels[posting.decision.disposition]}{group === 'contacted' ? '（已联系）' : ''}</small>
+      {group === 'eligible' && !selectable ? <small>缺少稳定岗位编号，不参与批量投递</small> : null}
       {posting.ownerReview ? <small>你的复核：{posting.ownerReview.decision === 'confirmed_direct' ? '已确认直招' : posting.ownerReview.decision === 'excluded' ? '已排除' : '待定'}</small> : null}
       {posting.preparation ? <small>{preparationStatusLabels[posting.preparation.status]}</small> : null}
     </button>
@@ -658,8 +660,19 @@ function SiteContactPanel({task,selected,session}:{task:CareerTaskView;selected:
     },
     onSettled:()=>{void cache.invalidateQueries({queryKey:['career-contacts',task.id]});},
   });
+  const contactStates = records.data?.map(record => `${record.id}:${record.state}`).join('|') ?? '';
+  const previousContactStates = useRef<string | null>(null);
+  useEffect(() => {
+    if (!records.data) return;
+    if (previousContactStates.current !== null && previousContactStates.current !== contactStates) {
+      void cache.invalidateQueries({ queryKey: ['career-task', task.id] });
+      void cache.invalidateQueries({ queryKey: ['career-tasks'] });
+      void cache.invalidateQueries({ queryKey: ['career-postings', task.id] });
+    }
+    previousContactStates.current = contactStates;
+  }, [cache, contactStates, records.data, task.id]);
   const modeAllowed=session?.automationMode==='contact'||session?.automationMode==='enabled';
-  const alreadyApproved=selected.some(posting=>records.data?.some(record=>record.taskPostingId===posting.id));
+  const alreadyApproved=selected.some(posting=>records.data?.some(record=>record.taskPostingId===posting.id&&record.state!=='cancelled'&&!(record.state==='failed'&&record.reason==='approval_session_changed')));
   const blocked=alreadyApproved||task.state.status!=='active'||task.state.phase!=='review'||!selected.length||session?.state!=='ready'||!modeAllowed;
   const labels={queued:'等待执行',dispatching:'正在发起沟通',confirmed:'站内已显示沟通状态',already_contacted:'之前已沟通，本次未点击',failed:'未完成，查看原因',unknown:'结果未知，禁止自动重试',cancelled:'已取消'};
   return <div className="career-card">
@@ -713,7 +726,8 @@ function TaskView({ taskId, navigate, openModelSettings, onStrictPractice }: {
     const first=currentGroups.eligible.length?'eligible':currentGroups.needs_review.length?'needs_review':currentGroups.excluded.length?'excluded':'contacted';
     setTab(first);setOpenPostingId(currentGroups[first][0]?.id??null);initialGroup.current=taskId;
   },[taskId,postings.data]);
-  const eligibleIds = groups.eligible.map(posting => posting.id);
+  const selectableEligible = groups.eligible.filter(canApprovePosting);
+  const eligibleIds = selectableEligible.map(posting => posting.id);
   const eligibleSignature = eligibleIds.join(',');
   useEffect(() => {
     setSelected(current => {
@@ -810,12 +824,13 @@ function TaskView({ taskId, navigate, openModelSettings, onStrictPractice }: {
       {postings.data && !postings.data.length ? <EmptyState isCompact title={scanning ? '正在读取岗位' : '本次任务没有读到岗位记录'} description={scanning ? '正在读取岗位，还没有可展示的记录。' : '原因可能登录未就绪、原生筛选未生效或站点没有返回结果，不能理解为“没有符合条件的岗位”。'} /> : null}
       {postings.data?.length ? <>
         <div className="career-selection">
-          <span>已选 {selected.length}/{CAREER_MAX_BATCH_ITEMS} 个可投递岗位</span>
+          <span>已选 {selected.length}/{selectableEligible.length} 个可投递岗位</span>
           <div className="panel-actions">
-            <Button onClick={() => { setSelected(groups.eligible.slice(0, CAREER_MAX_BATCH_ITEMS).map(posting => posting.id)); keptSelection.set(taskId, groups.eligible.slice(0, CAREER_MAX_BATCH_ITEMS).map(posting => posting.id)); }} isDisabled={!groups.eligible.length} label={`选中前 ${Math.min(CAREER_MAX_BATCH_ITEMS, groups.eligible.length)} 个可投递岗位`} />
+            <Button onClick={() => { setSelected(selectableEligible.slice(0, CAREER_MAX_BATCH_ITEMS).map(posting => posting.id)); keptSelection.set(taskId, selectableEligible.slice(0, CAREER_MAX_BATCH_ITEMS).map(posting => posting.id)); }} isDisabled={!selectableEligible.length} label={selectableEligible.length <= CAREER_MAX_BATCH_ITEMS ? `全选可投递岗位（${selectableEligible.length} 个）` : `选中前 ${CAREER_MAX_BATCH_ITEMS} 个可投递岗位`} />
             <Button onClick={() => { setSelected([]); keptSelection.set(taskId, []); }} isDisabled={!selected.length} label="清空选择" />
             <Button variant="primary" isDisabled={!selected.length || current.mode === 'preview'} onClick={() => { setError(''); setNotice(''); setApproving(true); }} label="可选：自定义文案与本地附件审批" />
           </div>
+          {groups.eligible.length > selectableEligible.length ? <p className="career-muted">其中 {groups.eligible.length - selectableEligible.length} 个岗位缺少稳定岗位编号，已从批量投递勾选排除。</p> : null}
           <p className="career-muted">勾选只保存在当前页面会话内；刷新后需要重新勾选，已保存的招呼语草稿不受影响。</p>
         </div>
         <TabList value={tab} onChange={value => { const next = value === 'needs_review' || value === 'excluded' || value === 'contacted' ? value : 'eligible'; setTab(next); setOpenPostingId(null); }} aria-label="岗位分组">
@@ -899,6 +914,17 @@ function BatchView({ batchId, navigate }: { batchId: string; navigate: (route: R
       return busy ? 2000 : false;
     },
   });
+  const confirmedConversations = batch.data?.items.filter(item => item.conversation.state === 'confirmed').length ?? 0;
+  const previousConfirmedConversations = useRef<number | null>(null);
+  useEffect(() => {
+    if (!batch.data) return;
+    if (previousConfirmedConversations.current !== null && previousConfirmedConversations.current !== confirmedConversations) {
+      void cache.invalidateQueries({ queryKey: ['career-task', batch.data.taskId] });
+      void cache.invalidateQueries({ queryKey: ['career-tasks'] });
+      void cache.invalidateQueries({ queryKey: ['career-postings', batch.data.taskId] });
+    }
+    previousConfirmedConversations.current = confirmedConversations;
+  }, [batch.data, cache, confirmedConversations]);
   const session = useSession();
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');

@@ -38,7 +38,10 @@ test('green theme retains the reference layout in preview, HTML and PDF', async 
     await expect(exported.locator('.resume-section-icon').first()).toHaveCSS('color', 'rgb(47, 158, 68)');
     await expect(exported.locator('body')).toHaveCSS('page', 'resume-green');
     await expect(exported.locator('.resume-header')).toHaveCSS('padding-top', '16px');
-    await expect(exported.locator('.resume-entry').first()).toHaveCSS('break-inside', 'avoid');
+    await expect(exported.locator('.resume-entry').first()).toHaveCSS('break-inside', 'auto');
+    await expect(exported.locator('.resume-entry-header').first()).toHaveCSS('break-inside', 'avoid');
+    await expect(exported.locator('.resume-entry-header').first()).toHaveCSS('break-after', 'avoid');
+    await expect(exported.locator('li').first()).toHaveCSS('break-inside', 'avoid');
     expect(await exported.evaluate(() => Array.from(document.styleSheets).flatMap(sheet => Array.from(sheet.cssRules)).filter(rule => rule instanceof CSSPageRule && rule.selectorText === 'resume-green').map(rule => rule.cssText))).toEqual([expect.stringContaining('margin: 0px 40px')]);
     await exported.screenshot({ path: 'test-results/resumes/green-print.png', fullPage: true });
   } finally { await exported.close(); }

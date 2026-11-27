@@ -603,7 +603,7 @@ a:hover { border-bottom-color: var(--theme-link-hover-border); }
 @media (max-width: 650px) {
   [data-theme="green"] body { width: 100%; min-height: 100vh; margin: 0; padding: 0 22px; border-radius: 0; box-shadow: none; }
 }
-.resume-section-title{break-after:avoid}.resume-entry,.resume-skill-item,li{break-inside:avoid}body{overflow-wrap:anywhere}.resume-entry-date{white-space:normal}.resume-example-notice{font-size:12px;padding:8px;background:#fff3cd;margin-bottom:12px}@page{size:A4;margin:14mm}@media print{html,body{background:white!important}body{padding:0;max-width:none;min-height:0;print-color-adjust:exact;-webkit-print-color-adjust:exact}}
+.resume-section-title,.resume-entry-header{break-after:avoid}.resume-entry-header,.resume-project-meta,.resume-skill-item,li{break-inside:avoid}body{overflow-wrap:anywhere}.resume-entry-date{white-space:normal}.resume-example-notice{font-size:12px;padding:8px;background:#fff3cd;margin-bottom:12px}@page{size:A4;margin:14mm}@media print{html,body{background:white!important}body{padding:0;max-width:none;min-height:0;print-color-adjust:exact;-webkit-print-color-adjust:exact}}
 /* Repeat green's print spacing on every page instead of only the first body fragment. */
 @page resume-green { size: A4; margin: 0 40px; }
 @media print {

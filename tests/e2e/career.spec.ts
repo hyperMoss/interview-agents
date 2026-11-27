@@ -148,12 +148,12 @@ test.describe('career search, approval, delivery and preparation', () => {
       // The per-row checkbox must drop the posting from the batch when unchecked, not only add it.
       const rowCheckbox = page.getByRole('checkbox', { name: /^选择 / }).first();
       await rowCheckbox.check();
-      await expect(page.locator('.career-selection')).toContainText('已选 1/10 个可投递岗位');
+      await expect(page.locator('.career-selection')).toContainText(/已选 1\/\d+ 个可投递岗位/);
       await rowCheckbox.uncheck();
       await expect(rowCheckbox).not.toBeChecked();
-      await expect(page.locator('.career-selection')).toContainText('已选 0/10 个可投递岗位');
+      await expect(page.locator('.career-selection')).toContainText(/已选 0\/\d+ 个可投递岗位/);
       await rowCheckbox.check();
-      await expect(page.locator('.career-selection')).toContainText('已选 1/10 个可投递岗位');
+      await expect(page.locator('.career-selection')).toContainText(/已选 1\/\d+ 个可投递岗位/);
       await page.getByRole('button', { name: /^审批所选的 \d+ 个岗位$/ }).click();
       await expect(page.getByRole('heading', { name: '确认这一批', exact: true })).toBeVisible();
       await expect(page.getByText('原始文件摘要')).toBeVisible();

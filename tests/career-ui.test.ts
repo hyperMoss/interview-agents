@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
-  bossSessionViewSchema, careerBatchItemViewSchema, careerDecisionSchema, careerGreetingSchema, careerTaskPostingViewSchema,
+  CAREER_MAX_BATCH_ITEMS, bossSessionViewSchema, careerBatchItemViewSchema, careerDecisionSchema, careerGreetingSchema, careerTaskPostingViewSchema,
   type BossSessionView, type CareerBatchItemView, type CareerDecision, type CareerTaskPostingView,
 } from '../packages/contracts/src/career';
 import {
-  actionLabels, approvalBlockers, approvalItems, approvalWarnings, batchItemActions, batchOutcome, formatSalary, greetingProblem,
+  actionLabels, approvalBlockers, approvalItems, approvalWarnings, batchItemActions, batchOutcome, canApprovePosting, formatSalary, greetingProblem,
   groupPostings, matchCoverage, preparationSummary, sessionGuidance, taskWarning, type CareerReasonCode,
 } from '../apps/web/src/career-view';
 import { personalizedPreparationSchema } from '../packages/contracts/src/preparation';
@@ -17,14 +17,14 @@ const decision = (disposition: CareerDecision['disposition'], codes: CareerReaso
   blacklistMatches: [],
 });
 const greeting = (text: string) => careerGreetingSchema.parse({ text, factualClaims: [], uncertainties: [], modelAttribution: { kind: 'connection', connectionId: crypto.randomUUID(), model: 'fixture-model' } });
-function posting(options: { disposition: CareerDecision['disposition']; codes: CareerReasonCode[]; title?: string; company?: string; greeting?: string }): CareerTaskPostingView {
+function posting(options: { disposition: CareerDecision['disposition']; codes: CareerReasonCode[]; title?: string; company?: string; greeting?: string; identitySource?: 'detail_link' | 'missing' | 'conflict' }): CareerTaskPostingView {
   return careerTaskPostingViewSchema.parse({
     id: crypto.randomUUID(), postingId: crypto.randomUUID(), revision: 0, snapshotHash: hash,
     observed: {
       site: 'boss', sitePostingId: `fixture-${crypto.randomUUID().slice(0, 8)}`, url: `http://127.0.0.1:4178/job_detail/${crypto.randomUUID().slice(0, 8)}.html`,
       title: options.title ?? '全栈工程师', company: options.company ?? '示例自研科技', location: '广州·天河', salaryRaw: '15-25K',
       jdText: '负责全栈应用开发：React 前端与 NestJS 后端，PostgreSQL 数据建模，编写自动化测试。', companyProfileText: '示例自研科技，自有研发团队。',
-      identitySource: 'detail_link',
+      identitySource: options.identitySource ?? 'detail_link',
       nativeFilterEvidence: { searchKey: '广州:全栈', controls: [{ label: '城市', selected: '广州', url: 'http://127.0.0.1:4178/web/geek/job?city=广州' }] },
     },
     decision: decision(options.disposition, options.codes),
@@ -96,15 +96,22 @@ describe('career review presentation', () => {
 });
 
 describe('career approval composition', () => {
-  it('rejects more than ten items, non-eligible rows, short greetings and a clearing session', () => {
-    const eleven = Array.from({ length: 11 }, () => posting({ disposition: 'eligible', codes: ['role_matched'], greeting: eligible.greeting?.text }));
-    const greetings = Object.fromEntries(eleven.map(item => [item.id, item.greeting?.text ?? '']));
-    expect(approvalBlockers({ selected: eleven, greetings, resumeVersionId: crypto.randomUUID(), session: session('ready') })).toContain('一批最多 10 个岗位，当前选了 11 个。');
+  it('allows selecting more than ten items up to CAREER_MAX_BATCH_ITEMS and rejects overflow, non-eligible rows, short greetings and a clearing session', () => {
+    const twelve = Array.from({ length: 12 }, () => posting({ disposition: 'eligible', codes: ['role_matched'], greeting: eligible.greeting?.text }));
+    const twelveGreetings = Object.fromEntries(twelve.map(item => [item.id, item.greeting?.text ?? '']));
+    expect(approvalBlockers({ selected: twelve, greetings: twelveGreetings, resumeVersionId: crypto.randomUUID(), session: session('ready') })).toEqual([]);
+    const overLimit = Array.from({ length: CAREER_MAX_BATCH_ITEMS + 1 }, () => posting({ disposition: 'eligible', codes: ['role_matched'], greeting: eligible.greeting?.text }));
+    const greetings = Object.fromEntries(overLimit.map(item => [item.id, item.greeting?.text ?? '']));
+    expect(approvalBlockers({ selected: overLimit, greetings, resumeVersionId: crypto.randomUUID(), session: session('ready') })).toContain(`一批最多 ${CAREER_MAX_BATCH_ITEMS} 个岗位，当前选了 ${CAREER_MAX_BATCH_ITEMS + 1} 个。`);
     const review = posting({ disposition: 'needs_review', codes: ['employment_unknown'] });
     expect(approvalBlockers({ selected: [review], greetings: { [review.id]: '你好，我想了解这个岗位的具体职责和团队情况。' }, resumeVersionId: crypto.randomUUID(), session: session('ready') })).toContain('所选岗位里包含需复核或已排除的记录，只能批准可投递岗位。');
     expect(approvalBlockers({ selected: [eligible], greetings: { [eligible.id]: '太短了' }, resumeVersionId: crypto.randomUUID(), session: session('ready') }).join()).toContain('招呼语至少需要 10 个字符');
     expect(approvalBlockers({ selected: [eligible], greetings: { [eligible.id]: eligible.greeting?.text ?? '' }, resumeVersionId: null, session: session('ready') })).toContain('先选择本任务固定的简历版本。');
     expect(approvalBlockers({ selected: [eligible], greetings: { [eligible.id]: eligible.greeting?.text ?? '' }, resumeVersionId: crypto.randomUUID(), session: session('clearing') })).toContain('BOSS 会话正在清除，不能批准新的外发。');
+    const missingIdentity = posting({ disposition: 'eligible', codes: ['role_matched', 'identity_missing'], greeting: eligible.greeting?.text, identitySource: 'missing' });
+    expect(canApprovePosting(eligible)).toBe(true);
+    expect(canApprovePosting(missingIdentity)).toBe(false);
+    expect(approvalBlockers({ selected: [missingIdentity], greetings: {}, resumeVersionId: crypto.randomUUID(), session: session('ready') })).toContain('所选岗位里包含缺少可靠岗位编号的记录，不能自动投递。');
     expect(approvalBlockers({ selected: [eligible], greetings: {}, resumeVersionId: crypto.randomUUID(), session: session('ready') })).toEqual([]);
   });
 

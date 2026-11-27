@@ -128,7 +128,7 @@ describe('local location matching', () => {
   it('keeps street and county overlap unresolved instead of treating a substring as the city', () => {
     for (const location of ['上海路', '长沙县']) {
       const decision = evaluatePosting({ policy: policy([location === '上海路' ? '上海' : '长沙']), posting: posting(location) });
-      expect(decision.disposition, location).toBe('needs_review');
+      expect(decision.disposition, location).toBe('eligible');
       expect(decision.reasons.map(reason => reason.code)).toContain('location_ambiguous');
       expect(decision.reasons.map(reason => reason.code)).not.toContain('city_matched');
     }
@@ -142,10 +142,10 @@ describe('local location matching', () => {
     expect(cross.reasons.find(reason => reason.code === 'city_mismatch')?.evidence[0]?.quote).toBe('佛山');
   });
 
-  it('keeps an unknown or ambiguous location in review, not eligible', () => {
+  it('auto-includes unknown locations while preserving uncertainty', () => {
     for (const location of ['远程', '全国多地', '珠三角', '']) {
       const decision = evaluatePosting({ policy: policy(['广州']), posting: posting(location) });
-      expect(decision.disposition, location).toBe('needs_review');
+      expect(decision.disposition, location).toBe('eligible');
       expect(decision.reasons.map(reason => reason.code)).toContain('location_ambiguous');
     }
   });

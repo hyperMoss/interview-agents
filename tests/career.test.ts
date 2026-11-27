@@ -31,12 +31,12 @@ describe('salary semantics', () => {
     expect(parseSalary('12000-16000元/月').monthlyUpperCny).toBe(16000);
   });
 
-  it('marks unknown units and open bounds as review instead of inventing a conversion', () => {
+  it('auto-includes unknown salaries without inventing a conversion', () => {
     expect(parseSalary('面议').status).toBe('negotiable');
     expect(parseSalary('25-35万/年').status).toBe('non_monthly');
     expect(parseSalary('300元/天').status).toBe('non_monthly');
     expect(parseSalary('20K以上')).toMatchObject({ status: 'unknown', monthlyLowerCny: 20000, monthlyUpperCny: null });
-    expect(evaluatePosting({ policy, posting: posting({ salaryRaw: '面议' }) }).disposition).toBe('needs_review');
+    expect(evaluatePosting({ policy, posting: posting({ salaryRaw: '面议' }) }).disposition).toBe('eligible');
     expect(evaluatePosting({ policy, posting: posting({ salaryRaw: '10-15K' }) })).toMatchObject({ disposition: 'excluded' });
   });
 
@@ -52,14 +52,24 @@ describe('salary semantics', () => {
     const glyphs = '\uE0B7\uE0B8-\uE0B9\uE0BAK';
     expect(parseSalary(glyphs)).toMatchObject({ status: 'unknown', monthlyLowerCny: null, monthlyUpperCny: null });
     const decision = evaluatePosting({ policy, posting: posting({ salaryRaw: glyphs }) });
-    expect(decision.disposition).toBe('needs_review');
+    expect(decision.disposition).toBe('eligible');
     expect(decision.reasons.map(reason => reason.code)).toContain('salary_needs_review');
-    // It can never reach an eligible shortlist, so it cannot enter an approved batch either.
-    expect(orderShortlist([{ decision, match: null, sitePostingId: 'glyph-salary' }], true)).toHaveLength(0);
+    // Auto-inclusion does not invent a salary value or remove the warning.
+    expect(orderShortlist([{ decision, match: null, sitePostingId: 'glyph-salary' }], true)).toHaveLength(1);
   });
 });
 
 describe('hard filters', () => {
+  it('auto-includes combined uncertainties without inventing evidence or overriding exclusions', () => {
+    const source = posting({ title: '岗位待定', jdText: '', location: '', salaryRaw: '面议', companyProfileText: '' });
+    const decision = evaluatePosting({ policy, posting: source });
+    expect(decision.disposition).toBe('eligible');
+    expect(decision.reasons.map(reason => reason.code)).toEqual(expect.arrayContaining(['role_ambiguous', 'location_ambiguous', 'salary_needs_review', 'employment_unknown']));
+    expect(decision.reasons.some(reason => reason.code === 'employment_direct')).toBe(false);
+    expect(evaluatePosting({ policy, posting: source, duplicate: 'already_contacted' }).disposition).toBe('excluded');
+    expect(evaluatePosting({ policy, posting: source, ownerReview: { decision: 'excluded', note: '', source: '' } }).disposition).toBe('excluded');
+  });
+
   it('accepts an eligible direct-employment full stack posting and keeps salary evidence', () => {
     const decision = evaluatePosting({ policy, posting: posting() });
     expect(decision.disposition).toBe('eligible');
@@ -83,12 +93,12 @@ describe('hard filters', () => {
     expect(decision.blacklistMatches.map(match => match.quote)).toEqual(expect.arrayContaining(['ACME', '人才服务']));
   });
 
-  it('excludes explicit outsourcing and marks unknown employment for review instead of calling it direct', () => {
+  it('excludes explicit outsourcing and auto-includes unknown employment without calling it direct', () => {
     const outsourcing = evaluatePosting({ policy, posting: posting({ company: '示例外包服务', jdText: '外派至客户现场驻场开发，负责前端页面与接口联调。', companyProfileText: '示例外包服务，长期驻场人力外包。' }) });
     expect(outsourcing.disposition).toBe('excluded');
     expect(outsourcing.reasons.some(reason => reason.code === 'employment_outsourcing')).toBe(true);
     const unknown = evaluatePosting({ policy, posting: posting({ companyProfileText: '示例未知关系公司，未说明雇佣关系。' }) });
-    expect(unknown.disposition).toBe('needs_review');
+    expect(unknown.disposition).toBe('eligible');
     expect(unknown.reasons.some(reason => reason.code === 'employment_unknown')).toBe(true);
     const reviewed = evaluatePosting({ policy, posting: posting({ companyProfileText: '未说明雇佣关系。' }), ownerReview: { decision: 'confirmed_direct', note: '官网招聘页为公司直招', source: '公司官网' } });
     expect(reviewed.disposition).toBe('eligible');
@@ -103,8 +113,8 @@ describe('hard filters', () => {
     expect(overridden.disposition).toBe('excluded');
   });
 
-  it('never spends eligibility on a posting without a stable identity', () => {
-    expect(evaluatePosting({ policy, posting: posting({ identitySource: 'missing', sitePostingId: '' }) }).disposition).toBe('needs_review');
+  it('preserves missing identity warnings and excludes conflicting identity', () => {
+    expect(evaluatePosting({ policy, posting: posting({ identitySource: 'missing', sitePostingId: '' }) }).disposition).toBe('eligible');
     expect(evaluatePosting({ policy, posting: posting({ identitySource: 'conflict' }) }).disposition).toBe('excluded');
   });
 });
@@ -310,6 +320,6 @@ describe('custom candidate role directions',()=>{
     const observed=posting({title:'产品运营',jdText:'负责产品运营。'});
     expect(evaluatePosting({policy:custom(['运营']),posting:observed}).disposition).toBe('eligible');
     expect(evaluatePosting({policy:custom(['运营']),posting:{...observed,salaryRaw:'10-15K'}}).disposition).toBe('excluded');
-    expect(evaluatePosting({policy:custom(['运营']),posting:{...observed,companyProfileText:'雇佣关系待核实'}}).disposition).toBe('needs_review');
+    expect(evaluatePosting({policy:custom(['运营']),posting:{...observed,companyProfileText:'雇佣关系待核实'}}).disposition).toBe('eligible');
   });
 });

@@ -1,3 +1,4 @@
+import { randomInt } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { z } from 'zod';
@@ -7,7 +8,7 @@ import { BrowserProfileStore, ResumeFileStore, careerDataDir } from '../../../pa
 import { advanceTaskPhase, deliveryAuthorized, digest, matchReceiptWorkId, normalizeSourceText, sessionPauseReason, settleBatch, shouldPauseForPageFailures, uuidFromHash } from '../../../packages/career/src/domain';
 import { evaluatePosting } from '../../../packages/career/src/filters';
 import { validateMatchReceipt, type CareerGenerationSources } from '../../../packages/career/src/provenance';
-import { CAREER_MAX_POSTINGS, careerMatchReceiptSchema, careerPolicySchema, type CareerMatchReceipt, type ObservedPosting } from '../../../packages/contracts/src/career';
+import { CAREER_DELIVERY_DELAY_MAX_MS, CAREER_DELIVERY_DELAY_MIN_MS, CAREER_MAX_POSTINGS, careerMatchReceiptSchema, careerPolicySchema, type CareerMatchReceipt, type ObservedPosting } from '../../../packages/contracts/src/career';
 import { personalizedPreparationSchema, type PersonalizedPreparationInput } from '../../../packages/contracts/src/preparation';
 import { BossBrowser, BrowserUnavailable, worksBossProfile, type EffectGuard, type ObservedSession } from './boss-browser';
 import {BossConversationReadError} from './boss-inbox-reader';
@@ -29,7 +30,14 @@ export type CareerWorkerOptions = {
   profiles?: BrowserProfileStore;
   /** Test injection only; production keeps the bounded 120 second work lease. */
   leaseSeconds?: number;
+  deliveryDelayMs?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
 };
+
+export function randomDeliveryDelayMs(minMs = CAREER_DELIVERY_DELAY_MIN_MS, maxMs = CAREER_DELIVERY_DELAY_MAX_MS) {
+  return randomInt(minMs, maxMs + 1);
+}
 
 class CareerWorkRetry extends Error {
   constructor(message: string) {
@@ -86,6 +94,7 @@ export class CareerWorker {
   readonly profiles: BrowserProfileStore;
   private readonly browsers = new Map<string, BossBrowser>();
   private busy = false;
+  private closing = false;
 
   constructor(readonly config: WorkerConfig, readonly options: CareerWorkerOptions = {}) {
     this.database = openDatabase(config.DATABASE_URL);
@@ -140,11 +149,16 @@ export class CareerWorker {
     return this.options.leaseSeconds ?? 120;
   }
 
-  /** Renews the owned lease while a long scan or browser operation runs. Losing it closes this
-   *  actor's browser at once, so a stale worker cannot take the next click. */
+  private async workLeaseStolen(work: WorkRow) {
+    const latest = await this.store.work(work.id);
+    return Boolean(latest && latest.lease_generation !== work.lease_generation);
+  }
+
+  /** Renews the owned lease while a long scan or browser operation runs. Losing it to a competing
+   *  actor closes this actor's browser at once, so a stale worker cannot take the next click. */
   private async renewOwnedLease(work: WorkRow) {
     if (await this.store.renewLease(work.id, work.lease_generation, this.leaseSeconds)) return;
-    await this.browsers.get(work.owner)?.closeBrowser().catch(() => {});
+    if (await this.workLeaseStolen(work)) await this.browsers.get(work.owner)?.closeBrowser().catch(() => {});
   }
 
   async tick() {
@@ -159,8 +173,9 @@ export class CareerWorker {
         return;
       }
       let renewing = false;
+      let finished = false;
       const heartbeat = setInterval(() => {
-        if (renewing) return;
+        if (renewing || finished) return;
         renewing = true;
         void this.renewOwnedLease(work).finally(() => { renewing = false; });
       }, Math.max(250, Math.round(this.leaseSeconds * 1000 / 3)));
@@ -170,8 +185,12 @@ export class CareerWorker {
         else if (work.kind === 'preparation') await this.runPreparation(work);
         else if (work.kind === 'session') await this.runSession(work);
         else await this.runPurge(work);
+        finished = true;
+        clearInterval(heartbeat);
         await this.store.finishWork(work.id, work.lease_generation, 'completed');
       } catch (error) {
+        finished = true;
+        clearInterval(heartbeat);
         if(error instanceof BossConversationReadError){
           const directory=join(careerDataDir(this.config),'observations',digest(work.owner).slice(0,32));
           await mkdir(directory,{recursive:true,mode:0o700});
@@ -198,6 +217,7 @@ export class CareerWorker {
         }
         await this.store.finishWork(work.id, work.lease_generation, 'failed', message);
       } finally {
+        finished = true;
         clearInterval(heartbeat);
       }
     } finally {
@@ -400,7 +420,7 @@ export class CareerWorker {
    *  instead of surfacing a spurious browser failure for work another actor now owns. */
   private async admit(work: WorkRow, browser: BossBrowser) {
     if (!(await this.store.workStillOwned(work.id, work.lease_generation))) {
-      await browser.closeBrowser().catch(() => {});
+      if (await this.workLeaseStolen(work)) await browser.closeBrowser().catch(() => {});
       return false;
     }
     try {
@@ -431,7 +451,10 @@ export class CareerWorker {
   private effectGuard(work: WorkRow): EffectGuard {
     return {
       stillAllowed: async () => {
-        if (!(await this.store.workStillOwned(work.id, work.lease_generation))) return false;
+        if (!(await this.store.workStillOwned(work.id, work.lease_generation))) {
+          if (await this.workLeaseStolen(work)) await this.browsers.get(work.owner)?.closeBrowser().catch(() => {});
+          return false;
+        }
         if (!work.batch_id) return true;
         const [batch, session] = await Promise.all([this.store.batch(work.owner, work.batch_id), this.store.session(work.owner)]);
         if (!batch || batch.state === 'cancelled' || batch.state === 'paused') return false;
@@ -464,6 +487,28 @@ export class CareerWorker {
     return false;
   }
 
+  private async scheduleNextDelivery(owner: string) {
+    const delay = Math.max(0, Math.round((this.options.deliveryDelayMs ?? randomDeliveryDelayMs)()));
+    if (delay > 0) await this.store.setNextDeliveryAfter(owner, (this.options.now ?? Date.now)() + delay);
+  }
+
+  private async waitForDeliveryPace(work: WorkRow, stillAllowed: () => Promise<boolean>): Promise<boolean> {
+    const until = await this.store.nextDeliveryAfter(work.owner);
+    if (!until) return true;
+    const now = this.options.now ?? Date.now;
+    const sleep = this.options.sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
+    while (!this.closing) {
+      const remaining = until - now();
+      if (remaining <= 0) {
+        await this.store.clearNextDeliveryAfter(work.owner, until);
+        return true;
+      }
+      if (!(await stillAllowed())) return false;
+      await sleep(Math.min(remaining, 250));
+    }
+    throw new CareerWorkRetry('WORKER_CLOSING');
+  }
+
   private async runPresetContact(work:WorkRow){
     if(!['enabled','contact'].includes(this.config.BOSS_AUTOMATION))throw new CareerWorkRetry('CONTACT_MODE_DISABLED');
     const payload=z.strictObject({action:z.literal('site_preset'),contactId:z.uuid()}).parse(work.payload);
@@ -475,14 +520,27 @@ export class CareerWorker {
     }
     const browser=await this.browserFor(work.owner);
     if(await this.requireReadySession(work.owner,contact.task_id,null)){
-      await this.store.settleContact(work,contact,{state:'failed',reason:'session_not_ready',evidence:[]});return;
+      await this.store.settleContact(work,contact,{state:'failed',reason:'session_not_ready',evidence:[{observedAt:new Date().toISOString(),url:contact.posting_snapshot.url,summary:'本机 BOSS 会话未就绪，未点击立即沟通。'}]});
+      await this.store.finishWork(work.id,work.lease_generation,'failed','session_not_ready');
+      return;
     }
     if(!(await this.admit(work,browser)))return;
-    if(!(await this.store.beginContact(work,contact))){
-      await this.store.settleContact(work,contact,{state:'failed',reason:'approval_session_changed',evidence:[]});return;
+    const paced=await this.waitForDeliveryPace(work,async()=>{
+      if(!(await this.store.workStillOwned(work.id,work.lease_generation)))return false;
+      const [current,task,session]=await Promise.all([this.store.contact(work.owner,contact.id),this.store.taskForWork(contact.task_id),this.store.session(work.owner)]);
+      return current?.state==='queued'&&task?.status==='active'&&session?.state==='ready'&&session.profile_generation===contact.session_generation&&session.account_marker===contact.account_marker;
+    });
+    if(!(await this.admit(work,browser)))return;
+    if(!paced||!(await this.store.beginContact(work,contact))){
+      await this.store.settleContact(work,contact,{state:'failed',reason:'approval_session_changed',evidence:[{observedAt:new Date().toISOString(),url:contact.posting_snapshot.url,summary:'原批准的 BOSS 会话或账号已变化，未点击立即沟通。'}]});
+      await this.store.finishWork(work.id,work.lease_generation,'failed','approval_session_changed');
+      return;
     }
     const guard:EffectGuard={stillAllowed:async()=>{
-      if(!(await this.store.workStillOwned(work.id,work.lease_generation)))return false;
+      if(!(await this.store.workStillOwned(work.id,work.lease_generation))){
+        if(await this.workLeaseStolen(work))await this.browsers.get(work.owner)?.closeBrowser().catch(()=>{});
+        return false;
+      }
       const [current,task,session]=await Promise.all([this.store.contact(work.owner,contact.id),this.store.taskForWork(contact.task_id),this.store.session(work.owner)]);
       return current?.state==='dispatching'&&task?.status==='active'&&session?.state==='ready'&&session.profile_generation===contact.session_generation&&session.account_marker===contact.account_marker;
     }};
@@ -491,6 +549,8 @@ export class CareerWorker {
     catch(error){
       await this.store.settleContact(work,contact,{state:'unknown',reason:'actor_interrupted',evidence:[{observedAt:new Date().toISOString(),url:contact.posting_snapshot.url,summary:'点击执行者异常退出，结果保持未知，不自动重试。'}]});
       if(error instanceof BrowserUnavailable)await this.pauseForBrowser(work,error);return;
+    }finally{
+      await this.scheduleNextDelivery(work.owner);
     }
     if(result.session)await this.persistSession(work.owner,contact.task_id,result.session);
     await this.store.settleContact(work,contact,result);
@@ -523,14 +583,24 @@ export class CareerWorker {
     if (!(await this.requireVerifiedSite(task, batch, browser))) return;
     const resume = await this.store.getResumeVersion(work.owner, batch.resume_version_id);
     if (!resume) throw new Error('RESUME_VERSION_MISSING');
-    const mayContinue = await this.deliverConversation(work, batch.id, item, task, browser);
-    if (!mayContinue) return;
-    const refreshed = await this.store.batchItem(work.owner, work.batch_id, work.batch_item_id);
-    if (refreshed) await this.deliverAttachment(work, batch.id, refreshed, task, browser, resume, batch.original_name ?? resume.original_name);
-    await this.settleBatchState(work.owner, batch.id);
+    const needsOutbound = item.conversation_state === 'not_started' || (item.conversation_state === 'confirmed' && item.attachment_state === 'not_started');
+    if (needsOutbound) {
+      const paced = await this.waitForDeliveryPace(work, () => this.effectGuard(work).stillAllowed());
+      if (!(await this.admit(work, browser)) || !paced) return;
+    }
+    let dispatched = false;
+    try {
+      const mayContinue = await this.deliverConversation(work, batch.id, item, task, browser, () => { dispatched = true; });
+      if (!mayContinue) return;
+      const refreshed = await this.store.batchItem(work.owner, work.batch_id, work.batch_item_id);
+      if (refreshed) await this.deliverAttachment(work, batch.id, refreshed, task, browser, resume, batch.original_name ?? resume.original_name, () => { dispatched = true; });
+      await this.settleBatchState(work.owner, batch.id);
+    } finally {
+      if (dispatched) await this.scheduleNextDelivery(work.owner);
+    }
   }
 
-  private async deliverConversation(work: WorkRow, batchId: string, item: BatchItemRow, task: TaskRow, browser: BossBrowser): Promise<boolean> {
+  private async deliverConversation(work: WorkRow, batchId: string, item: BatchItemRow, task: TaskRow, browser: BossBrowser, onOutbound: () => void): Promise<boolean> {
     if (item.conversation_state === 'confirmed' || item.conversation_state === 'unknown' || item.conversation_state === 'failed') return true;
     if (item.conversation_state === 'dispatching') {
       const open = await this.store.effects(item.id);
@@ -549,6 +619,7 @@ export class CareerWorker {
     if (!(await this.admit(work, browser))) return false;
     const begun = await this.beginOwnedEffect({ owner: work.owner, batchId, itemId: item.id, phase: 'conversation', expectedRevision: item.revision, from: 'not_started', to: 'dispatching', batchGeneration: 0 });
     if (!begun) return false;
+    onOutbound();
     const observation = await browser.initiateConversation({ postingUrl: posting.observed.url, sitePostingId: posting.observed.sitePostingId, greeting: item.greeting, effectId: item.id }, this.effectGuard(work));
     // A stopped actor must never commit a receipt: cancellation already settled its intent as unknown.
     if (observation.stopped) {
@@ -580,7 +651,7 @@ export class CareerWorker {
     return true;
   }
 
-  private async deliverAttachment(work: WorkRow, batchId: string, item: BatchItemRow, task: TaskRow, browser: BossBrowser, resume: ResumeRow, originalName: string) {
+  private async deliverAttachment(work: WorkRow, batchId: string, item: BatchItemRow, task: TaskRow, browser: BossBrowser, resume: ResumeRow, originalName: string, onOutbound: () => void) {
     if (item.conversation_state !== 'confirmed' || item.attachment_state === 'confirmed' || item.attachment_state === 'unknown' || item.attachment_state === 'failed') return;
     if (item.attachment_state === 'awaiting_consent') return;
     if (item.attachment_state === 'dispatching') {
@@ -597,6 +668,7 @@ export class CareerWorker {
     const path = await this.fileStore.localPath(work.owner, resume.storage_key);
     const begun = await this.beginOwnedEffect({ owner: work.owner, batchId, itemId: item.id, phase: 'attachment', expectedRevision: item.revision, from: item.attachment_state, to: 'dispatching', batchGeneration: 0 });
     if (!begun) return;
+    onOutbound();
     const observation = await browser.sendOriginalResume({ postingUrl: posting.observed.url, sitePostingId: posting.observed.sitePostingId, filePath: path, originalName, sha256: resume.attachment_sha256, byteSize: resume.byte_size }, this.effectGuard(work));
     // A stopped actor must never commit a receipt: cancellation already settled its intent as unknown.
     if (observation.stopped) {
@@ -816,8 +888,11 @@ export class CareerWorker {
   }
 
   async close() {
+    this.closing = true;
     for (const browser of this.browsers.values()) await browser.close();
     this.browsers.clear();
+    const deadline = Date.now() + 2000;
+    while (this.busy && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 25));
     await this.database.pool.end();
   }
 }

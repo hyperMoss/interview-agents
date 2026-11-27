@@ -349,3 +349,9 @@ CREATE TABLE IF NOT EXISTS app_preparation_history (
   updated_at text NOT NULL
 );
 CREATE INDEX IF NOT EXISTS preparation_history_owner ON app_preparation_history(owner, created_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS app_career_delivery_pacing (
+  owner text PRIMARY KEY,
+  next_delivery_after_ms integer NOT NULL,
+  updated_at text NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f000Z','now'))
+);

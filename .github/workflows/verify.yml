@@ -71,7 +71,13 @@ jobs:
       - name: Run Chrome desktop and mobile acceptance
         env:
           PLAYWRIGHT_JSON_OUTPUT_FILE: .ci-output/browser-results.json
-        run: pnpm exec playwright test --reporter=line,json
+        # Live third-party availability is not part of the local fixture regression.
+        run: pnpm exec playwright test --grep-invert 'public LeetCode URL imports' --reporter=line,json
+
+      - name: Run isolated workflow acceptance
+        env:
+          PLAYWRIGHT_JSON_OUTPUT_FILE: .ci-output/workflow-browser-results.json
+        run: pnpm exec playwright test --config tests/workflow-playwright.config.ts --reporter=line,json
 
       - name: Save verification results and failure evidence
         if: ${{ always() }}

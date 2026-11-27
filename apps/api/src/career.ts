@@ -107,9 +107,8 @@ export class CareerService {
   }
 
   private async taskView(owner: string, task: Awaited<ReturnType<CareerStore['getTask']>> extends infer T ? NonNullable<T> : never): Promise<CareerTaskView> {
-    const counts = await this.store.dispositionCounts(task.id);
+    const counts = await this.store.taskSummaryCounts(task.id);
     const batches = await this.store.batchesForTask(task.id);
-    const duplicates = await this.pool.query("SELECT count(*) AS total FROM app_career_task_postings WHERE task_id=$1 AND EXISTS (SELECT 1 FROM json_each(decision,'$.reasons') r WHERE r.value->>'code'='already_contacted')", [task.id]);
     return careerTaskViewSchema.parse({
       id: task.id, revision: task.revision, state: taskState(task), policy: task.policy,
       resumeVersionId: task.resume_version_id, resumeTextSha256: task.resume_text_sha256, attachmentSha256: task.attachment_sha256,
@@ -117,7 +116,7 @@ export class CareerService {
       model: task.model_source,
       readCount: task.read_count, createdAt: task.created_at.toISOString(), updatedAt: task.updated_at.toISOString(),
       shortlistCount: counts.eligible, excludedCount: counts.excluded, reviewCount: counts.needs_review,
-      duplicateCount: z.object({ total: z.number() }).parse(duplicates.rows[0]).total,
+      duplicateCount: counts.contacted,
       batches: batches.map(batch => ({ id: batch.id, state: batch.state, approvedAt: batch.approved_at.toISOString() })),
     });
   }
@@ -182,11 +181,16 @@ export class CareerService {
   async listPostings(owner: string, taskId: string) {
     const task = await this.taskRow(owner, taskId);
     const rows = await this.store.listTaskPostings(owner, taskId);
-    const parsed = rows.map(row => careerTaskPostingViewSchema.parse({
-      id: row.id, postingId: row.posting_id, revision: row.revision, snapshotHash: row.snapshot_hash, observed: row.observed,
-      decision: row.decision, match: row.match, greeting: row.greeting, greetingRevision: row.greeting_revision,
-      ownerReview: row.owner_review, preparation: row.preparation,
-    }));
+    const parsed = rows.map(row => {
+      const decision = row.contacted && !row.decision.reasons.some(reason => reason.code === 'already_contacted')
+        ? { ...row.decision, reasons: [...row.decision.reasons.slice(0, 7), { code: 'already_contacted' as const, evidence: [] }] }
+        : row.decision;
+      return careerTaskPostingViewSchema.parse({
+        id: row.id, postingId: row.posting_id, revision: row.revision, snapshotHash: row.snapshot_hash, observed: row.observed,
+        decision, match: row.match, greeting: row.greeting, greetingRevision: row.greeting_revision,
+        ownerReview: row.owner_review, preparation: row.preparation,
+      });
+    });
     // The API returns the authoritative grounded shortlist order (not creation order); non-eligible
     // rows stay in creation order and remain visible in their own disposition tabs.
     const eligible = orderShortlist(parsed.filter(row => row.decision.disposition === 'eligible').map(row => ({ ...row, sitePostingId: row.observed.sitePostingId })), task.policy.preferAiApplication)

@@ -92,6 +92,10 @@ export function postingGroup(posting: CareerTaskPostingView): PostingGroupKey {
   return posting.decision.disposition;
 }
 
+export function canApprovePosting(posting: CareerTaskPostingView) {
+  return postingGroup(posting) === 'eligible' && posting.observed.identitySource === 'detail_link';
+}
+
 export function groupPostings(postings: CareerTaskPostingView[]): Record<PostingGroupKey, CareerTaskPostingView[]> {
   const groups: Record<PostingGroupKey, CareerTaskPostingView[]> = { eligible: [], needs_review: [], excluded: [], contacted: [] };
   for (const posting of postings) groups[postingGroup(posting)].push(posting);
@@ -133,6 +137,7 @@ export function approvalBlockers({ selected, greetings, resumeVersionId, session
   if (!selected.length) blockers.push('至少选择一个可投递岗位。');
   if (selected.length > CAREER_MAX_BATCH_ITEMS) blockers.push(`一批最多 ${CAREER_MAX_BATCH_ITEMS} 个岗位，当前选了 ${selected.length} 个。`);
   if (selected.some(posting => posting.decision.disposition !== 'eligible')) blockers.push('所选岗位里包含需复核或已排除的记录，只能批准可投递岗位。');
+  if (selected.some(posting => posting.observed.identitySource !== 'detail_link')) blockers.push('所选岗位里包含缺少可靠岗位编号的记录，不能自动投递。');
   if (!resumeVersionId) blockers.push('先选择本任务固定的简历版本。');
   for (const posting of selected) {
     const text = greetings[posting.id] ?? posting.greeting?.text ?? '';
