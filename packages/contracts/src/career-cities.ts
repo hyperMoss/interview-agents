@@ -32,6 +32,7 @@ export const bossCitySnapshot = bossCitySnapshotSchema.parse(snapshot);
 export const bossCities: readonly BossCity[] = bossCitySnapshot.cities;
 
 export const CAREER_MAX_CITIES = 10;
+export const CAREER_DEFAULT_CITY = '广州' as const;
 export const CAREER_DEFAULT_CITIES: readonly [string, string] = ['广州', '深圳'];
 
 // Snapshot validation guarantees a non-empty catalog before constructing the enum.
@@ -48,7 +49,7 @@ export function bossCityCode(name: string): number | undefined {
   return cityByName.get(name)?.code;
 }
 
-/** Exact-name or province substring search for the city multi-select. Unknown text matches nothing. */
+/** Exact-name or province substring search for the city selector. Unknown text matches nothing. */
 export function searchBossCities(query: string): BossCity[] {
   const needle = query.normalize('NFKC').trim().toLowerCase();
   if (!needle) return [];

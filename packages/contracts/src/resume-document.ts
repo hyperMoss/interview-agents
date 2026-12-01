@@ -3,11 +3,13 @@ import { z } from 'zod';
 const text = z.string();
 const bullets = z.array(text.min(1));
 export const resumeThemes = ['minimal', 'navy', 'ats', 'teal', 'graphite', 'editorial', 'green'] as const;
+export const resumeLocales = ['zh-CN', 'en'] as const;
 export const resumeSections = ['header', 'summary', 'skills', 'work', 'projects', 'education'] as const;
 export const resumeDocumentSchema = z.looseObject({
   schemaVersion: z.literal(3),
   name: text, title: text, experience: text, exampleNotice: text.optional(),
   theme: z.enum(resumeThemes).optional(),
+  locale: z.enum(resumeLocales).optional(),
   style: z.looseObject({ spacing: z.strictObject({
     'resume-line-height': z.number().min(1).max(3).optional(),
     'resume-heading-size': z.number().int().min(18).max(48).optional(),

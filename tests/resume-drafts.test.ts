@@ -75,6 +75,29 @@ it('renders ordered content with escaped text, inline formatting and restrictive
   expect(html).toContain('<em>TypeScript</em>');
   expect(html.indexOf('专业技能')).toBeLessThan(html.indexOf('<header'));
   expect(html).toContain("default-src &#x27;none&#x27;");
+  expect(html).toContain('<html lang="zh-CN"');
+});
+it('renders English section headings and project metadata labels when locale is en', () => {
+  const data = {
+    ...emptyResume,
+    locale: 'en' as const,
+    name: 'Synthetic Candidate',
+    title: 'Full-Stack Engineer',
+    order: ['header', 'summary', 'skills', 'work', 'projects', 'education'] as const,
+    summary: { items: ['Built full-stack systems.'] },
+    skills: [{ level: 'Proficient', content: 'React, TypeScript' }],
+    work: [{ company: 'Example Corp', position: 'Engineer', date: '2023.01 — Present', summary: ['Delivered features.'] }],
+    projects: [{ name: 'Synthetic Project', date: '2024', background: 'Project scope', techStack: 'React, NestJS', role: 'Lead', summary: ['Shipped v1.'] }],
+    education: [{ institution: 'Example University', degree: 'B.S. in Computer Science', date: '2018 — 2022' }],
+  };
+  const html = resumeHtml({ ...data, order: [...data.order] }, 'body{color:black}');
+  expect(html).toContain('<html lang="en"');
+  for (const heading of ['Summary', 'Skills', 'Work Experience', 'Projects', 'Education', 'Overview', 'Tech Stack', 'Role']) {
+    expect(html).toContain(heading);
+  }
+  for (const zhHeading of ['个人简介', '专业技能', '工作经历', '项目经历', '教育背景', '项目背景', '技术栈', '职责']) {
+    expect(html).not.toContain(zhHeading);
+  }
 });
 it('restores resume deep links and preserves the existing attachment-library URL', () => {
   const route = { page: 'resumeStudio', resumeId: crypto.randomUUID() } as const;

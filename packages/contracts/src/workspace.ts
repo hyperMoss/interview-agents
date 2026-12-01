@@ -71,15 +71,28 @@ const preparationPageSchema = z.strictObject({
   form: preparationInputSchema.extend({ role: z.string().max(120), jobDescription: z.string().max(12000) }),
   draft: z.strictObject({ input: preparationInputSchema, result: preparationResultSchema, cards: z.array(preparationCardSchema).min(3).max(12) }).nullable(),
 });
+export const CAREER_SEARCH_PREFERENCES_KEY = 'career-search-preferences-v1' as const;
+const careerCustomRoleKeywordSchema = z.string().trim().min(1).max(40)
+  .refine(value => !/[\u0000-\u001f\u007f]/.test(value), '方向不能包含控制字符');
+const careerCompanyBlacklistKeywordSchema = z.string().trim().min(1).max(40);
+export const careerSearchPreferencesSchema = z.strictObject({
+  version: z.literal(1).default(1),
+  customRoleKeywords: z.array(careerCustomRoleKeywordSchema).max(6)
+    .refine(values => new Set(values.map(value => value.normalize('NFKC').toLowerCase())).size === values.length, '自定义方向不能重复'),
+  companyBlacklistKeywords: z.array(careerCompanyBlacklistKeywordSchema).max(50)
+    .refine(values => new Set(values).size === values.length, '黑名单关键词不能重复'),
+});
+export type CareerSearchPreferences = z.infer<typeof careerSearchPreferencesSchema>;
+
 const answerKey = /^answer-[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}-.{1,150}$/i;
-const knownKeys = new Set(['boss-inbox-job','boss-interview-origin','interview-intake', 'interview-selected', 'resume-library-draft', 'jd-preparation-v1', 'algorithm-practice-v1', 'hot100-practice-v1', 'algorithm-view', 'job-profiles-v1', 'review-list-v1', 'workspace-route']);
+const knownKeys = new Set(['boss-inbox-job','boss-interview-origin','interview-intake', 'interview-selected', 'resume-library-draft', 'jd-preparation-v1', 'algorithm-practice-v1', 'hot100-practice-v1', 'algorithm-view', 'job-profiles-v1', 'review-list-v1', 'workspace-route', CAREER_SEARCH_PREFERENCES_KEY]);
 export function isWorkspaceKey(key: string) { return knownKeys.has(key) || answerKey.test(key); }
 export function workspaceCategory(key: string): WorkspaceCategory {
   if (key === 'algorithm-practice-v1' || key === 'hot100-practice-v1' || key === 'algorithm-view') return 'algorithm';
   if (key === 'jd-preparation-v1') return 'preparation';
   if (key === 'job-profiles-v1') return 'profiles';
   if (key === 'review-list-v1') return 'reviews';
-  return key === 'workspace-route' ? 'settings' : 'interviews';
+  return key === 'workspace-route' || key === CAREER_SEARCH_PREFERENCES_KEY ? 'settings' : 'interviews';
 }
 export function isSensitiveWorkspaceKey(key: string) { return !['algorithm', 'settings'].includes(workspaceCategory(key)); }
 
@@ -98,6 +111,7 @@ export function normalizeWorkspaceValue(key: string, value: string, salvage = fa
   if (key === 'job-profiles-v1') return JSON.stringify(parseCollection(parsed, jobProfilesSchema, 'profiles', jobProfileSchema, salvage));
   if (key === 'review-list-v1') return JSON.stringify(parseCollection(parsed, reviewListSchema, 'items', reviewItemSchema, salvage));
   if (key === 'algorithm-practice-v1') return JSON.stringify(parseCollection(parsed, algorithmDraftSchema, 'drills', drillSchema, salvage));
+  if (key === CAREER_SEARCH_PREFERENCES_KEY) return JSON.stringify(parseCareerSearchPreferences(parsed, salvage));
   if (!salvage) return JSON.stringify(hot100DraftSchema.parse(parsed));
   const oldDraft = z.object({ version: z.literal(1), selectedId: z.unknown(), filters: z.unknown(), entries: z.array(z.unknown()).max(2000) }).parse(parsed);
   const entries = new Map<number, z.infer<typeof hot100EntrySchema>>();
@@ -116,6 +130,39 @@ function parseCollection<T>(value: unknown, schema: z.ZodType<T>, field: string,
   const valid = items.flatMap(item => { const result = itemSchema.safeParse(item); return result.success ? [result.data] : []; });
   const limits: Record<string, number> = { profiles: 50, items: 1000, drills: 20 };
   return schema.parse({ ...object, [field]: valid.slice(-(limits[field] ?? valid.length)) });
+}
+function parseCareerSearchPreferences(value: unknown, salvage: boolean): CareerSearchPreferences {
+  if (!salvage) return careerSearchPreferencesSchema.parse(value);
+  const object = z.record(z.string(), z.unknown()).parse(value);
+  if ('version' in object && object.version !== undefined && object.version !== 1) {
+    throw new Error('不支持的求职筛选缓存版本。');
+  }
+  if (!('customRoleKeywords' in object) && !('companyBlacklistKeywords' in object)) {
+    throw new Error('求职筛选缓存缺少必要字段。');
+  }
+  const seenRoles = new Map<string, string>();
+  if (Array.isArray(object.customRoleKeywords)) {
+    for (const item of object.customRoleKeywords) {
+      if (seenRoles.size >= 6) break;
+      const result = careerCustomRoleKeywordSchema.safeParse(item);
+      if (!result.success) continue;
+      const normalizedKey = result.data.normalize('NFKC').toLowerCase();
+      if (!seenRoles.has(normalizedKey)) seenRoles.set(normalizedKey, result.data);
+    }
+  }
+  const seenBlacklist = new Set<string>();
+  if (Array.isArray(object.companyBlacklistKeywords)) {
+    for (const item of object.companyBlacklistKeywords) {
+      if (seenBlacklist.size >= 50) break;
+      const result = careerCompanyBlacklistKeywordSchema.safeParse(item);
+      if (result.success) seenBlacklist.add(result.data);
+    }
+  }
+  return careerSearchPreferencesSchema.parse({
+    version: 1,
+    customRoleKeywords: [...seenRoles.values()],
+    companyBlacklistKeywords: [...seenBlacklist],
+  });
 }
 export const workspaceBackupRecordSchema = z.strictObject({
   key: z.string().max(220).refine(isWorkspaceKey, '不支持的本机数据类型。'), value: z.string().max(2_000_000),

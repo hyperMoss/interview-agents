@@ -2,7 +2,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { IDBFactory, IDBObjectStore } from 'fake-indexeddb';
 import { WorkspaceStore } from '../apps/web/src/workspace-store';
 import { defaultAlgorithmDraft, getAlgorithmDrillTarget, recordTyping } from '../apps/web/src/algorithm-draft';
-import { workspaceBackupSchema } from '../packages/contracts/src/workspace';
+import {
+  CAREER_SEARCH_PREFERENCES_KEY, careerSearchPreferencesSchema, isSensitiveWorkspaceKey, isWorkspaceKey,
+  normalizeWorkspaceValue, workspaceBackupSchema, workspaceCategory,
+} from '../packages/contracts/src/workspace';
 
 class LegacyStorage implements Storage {
   private items = new Map<string, string>();
@@ -206,4 +209,101 @@ it('persists the selected resume copy for attachment round trips without includi
   const reopened = makeStore(factory); await reopened.initialize();
   expect(reopened.read('resume-library-draft')).toBe(id);
   expect(JSON.stringify(reopened.backup())).not.toContain(id);
+});
+
+describe('career search preferences workspace contract', () => {
+  it('registers as a non-sensitive settings key and persists across store reopening and backup', async () => {
+    expect(CAREER_SEARCH_PREFERENCES_KEY).toBe('career-search-preferences-v1');
+    expect(isWorkspaceKey(CAREER_SEARCH_PREFERENCES_KEY)).toBe(true);
+    expect(workspaceCategory(CAREER_SEARCH_PREFERENCES_KEY)).toBe('settings');
+    expect(isSensitiveWorkspaceKey(CAREER_SEARCH_PREFERENCES_KEY)).toBe(false);
+
+    const payload = careerSearchPreferencesSchema.parse({
+      customRoleKeywords: ['  AI Agent  ', 'RAG 架构'],
+      companyBlacklistKeywords: ['  外包  ', '人才服务'],
+    });
+    expect(payload).toEqual({
+      version: 1,
+      customRoleKeywords: ['AI Agent', 'RAG 架构'],
+      companyBlacklistKeywords: ['外包', '人才服务'],
+    });
+
+    const factory = new IDBFactory();
+    const store = makeStore(factory);
+    await store.initialize();
+    expect(store.write(CAREER_SEARCH_PREFERENCES_KEY, JSON.stringify(payload))).toBe(true);
+    await store.flush();
+    expect(store.backup().records.some(record => record.key === CAREER_SEARCH_PREFERENCES_KEY)).toBe(true);
+    store.close();
+
+    const reopened = makeStore(factory);
+    await reopened.initialize();
+    expect(JSON.parse(reopened.read(CAREER_SEARCH_PREFERENCES_KEY) ?? 'null')).toEqual(payload);
+    await reopened.clearCategory('settings');
+    expect(reopened.read(CAREER_SEARCH_PREFERENCES_KEY)).toBeNull();
+  });
+
+  it('validates limits, trimming, control chars, and uniqueness in strict mode', () => {
+    const normalized = JSON.parse(normalizeWorkspaceValue(CAREER_SEARCH_PREFERENCES_KEY, JSON.stringify({
+      customRoleKeywords: ['  AI 应用  '],
+      companyBlacklistKeywords: ['  外包  '],
+    })));
+    expect(normalized).toEqual({ version: 1, customRoleKeywords: ['AI 应用'], companyBlacklistKeywords: ['外包'] });
+
+    expect(() => normalizeWorkspaceValue(CAREER_SEARCH_PREFERENCES_KEY, JSON.stringify({
+      customRoleKeywords: ['AI', 'ａｉ'], companyBlacklistKeywords: [],
+    }))).toThrow();
+    expect(() => normalizeWorkspaceValue(CAREER_SEARCH_PREFERENCES_KEY, JSON.stringify({
+      customRoleKeywords: ['bad\u0007role'], companyBlacklistKeywords: [],
+    }))).toThrow();
+    expect(() => normalizeWorkspaceValue(CAREER_SEARCH_PREFERENCES_KEY, JSON.stringify({
+      customRoleKeywords: ['   '], companyBlacklistKeywords: [],
+    }))).toThrow();
+    expect(() => normalizeWorkspaceValue(CAREER_SEARCH_PREFERENCES_KEY, JSON.stringify({
+      customRoleKeywords: ['1', '2', '3', '4', '5', '6', '7'], companyBlacklistKeywords: [],
+    }))).toThrow();
+    expect(() => normalizeWorkspaceValue(CAREER_SEARCH_PREFERENCES_KEY, JSON.stringify({
+      customRoleKeywords: ['a'.repeat(41)], companyBlacklistKeywords: [],
+    }))).toThrow();
+    expect(() => normalizeWorkspaceValue(CAREER_SEARCH_PREFERENCES_KEY, JSON.stringify({
+      customRoleKeywords: [], companyBlacklistKeywords: ['外包', '外包'],
+    }))).toThrow();
+    expect(() => normalizeWorkspaceValue(CAREER_SEARCH_PREFERENCES_KEY, JSON.stringify({
+      customRoleKeywords: [], companyBlacklistKeywords: Array.from({ length: 51 }, (_, i) => `kw-${i}`),
+    }))).toThrow();
+    expect(() => normalizeWorkspaceValue(CAREER_SEARCH_PREFERENCES_KEY, JSON.stringify({
+      version: 2, customRoleKeywords: [], companyBlacklistKeywords: [],
+    }))).toThrow();
+    expect(() => normalizeWorkspaceValue(CAREER_SEARCH_PREFERENCES_KEY, JSON.stringify({
+      customRoleKeywords: [], companyBlacklistKeywords: [], extra: true,
+    }))).toThrow();
+  });
+
+  it('salvages valid keywords and drops damaged or duplicate entries during recovery', async () => {
+    const legacy = new LegacyStorage();
+    legacy.setItem(CAREER_SEARCH_PREFERENCES_KEY, JSON.stringify({
+      customRoleKeywords: ['  AI Agent ', 'ai agent', 'bad\u0000', '', 'a'.repeat(41), 123, 'R1', 'R2', 'R3', 'R4', 'R5', 'R6'],
+      companyBlacklistKeywords: ['  外包  ', '外包', '', null, ...Array.from({ length: 55 }, (_, i) => `黑名单-${i}`)],
+      staleField: 'ignored',
+    }));
+
+    const store = makeStore(new IDBFactory(), legacy);
+    await store.initialize();
+    const salvaged = JSON.parse(store.read(CAREER_SEARCH_PREFERENCES_KEY) ?? 'null');
+    expect(salvaged).toEqual({
+      version: 1,
+      customRoleKeywords: ['AI Agent', 'R1', 'R2', 'R3', 'R4', 'R5'],
+      companyBlacklistKeywords: ['外包', ...Array.from({ length: 49 }, (_, i) => `黑名单-${i}`)],
+    });
+    expect(store.getSnapshot().warnings.length).toBeGreaterThan(0);
+
+    const partial = JSON.parse(normalizeWorkspaceValue(CAREER_SEARCH_PREFERENCES_KEY, JSON.stringify({
+      customRoleKeywords: 'corrupted',
+      companyBlacklistKeywords: ['人力外包'],
+    }), true));
+    expect(partial).toEqual({ version: 1, customRoleKeywords: [], companyBlacklistKeywords: ['人力外包'] });
+
+    expect(() => normalizeWorkspaceValue(CAREER_SEARCH_PREFERENCES_KEY, JSON.stringify({ version: 2, customRoleKeywords: [] }), true)).toThrow();
+    expect(() => normalizeWorkspaceValue(CAREER_SEARCH_PREFERENCES_KEY, JSON.stringify({ unrelated: true }), true)).toThrow();
+  });
 });

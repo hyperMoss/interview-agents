@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
-  CAREER_DEFAULT_CITIES, CAREER_MAX_CITIES, bossCities, bossCityCode, bossCitySnapshot, careerCitySchema, findBossCity, searchBossCities,
+  CAREER_DEFAULT_CITIES, CAREER_DEFAULT_CITY, CAREER_MAX_CITIES, bossCities, bossCityCode, bossCitySnapshot, careerCitySchema, findBossCity, searchBossCities,
 } from '../packages/contracts/src/career-cities';
-import { careerPolicySchema, careerTaskCreateSchema, type ObservedPosting } from '../packages/contracts/src/career';
+import { CAREER_DEFAULT_CITY as careerReexportedDefaultCity, careerPolicySchema, careerTaskCreateSchema, type ObservedPosting } from '../packages/contracts/src/career';
 import { evaluatePosting } from '../packages/career/src/filters';
 import { BrowserUnavailable, searchPlan, worksSearchUrl } from '../apps/worker/src/boss-browser';
 
@@ -62,10 +62,14 @@ describe('BOSS mainland city snapshot', () => {
 });
 
 describe('city selection contract', () => {
-  it('keeps the historical 广州/深圳 default and accepts new mainland cities', () => {
+  it('exports the single-city default alongside historical multi-city defaults and accepts 1..10 cities', () => {
+    expect(CAREER_DEFAULT_CITY).toBe('广州');
+    expect(careerReexportedDefaultCity).toBe(CAREER_DEFAULT_CITY);
     expect(CAREER_DEFAULT_CITIES).toEqual(['广州', '深圳']);
     expect(careerCitySchema.parse('杭州')).toBe('杭州');
+    expect(policy([CAREER_DEFAULT_CITY]).cities).toEqual(['广州']);
     expect(policy(['广州', '深圳']).cities).toEqual(['广州', '深圳']);
+    expect(policy(['广州', '深圳', '东莞', '佛山']).cities).toEqual(['广州', '深圳', '东莞', '佛山']);
     expect(policy(['北京', '杭州', '成都']).cities).toEqual(['北京', '杭州', '成都']);
     expect(careerTaskCreateSchema.parse({
       mode: 'preview', requestId: '00000000-0000-4000-8000-000000000000',

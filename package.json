@@ -29,7 +29,7 @@
     "algorithm": "node --import tsx scripts/algorithm-practice.ts",
     "algorithm:update": "node --import tsx scripts/update-hot100.ts",
     "boss:login": "node --import tsx --env-file-if-exists=.env scripts/boss-login.ts",
-    "dev": "pnpm factory:check && concurrently -k -n api,agent,worker,web \"pnpm dev:api\" \"pnpm dev:agent\" \"pnpm dev:worker\" \"pnpm dev:web\"",
+    "dev": "pnpm factory:check && pnpm db:migrate && concurrently -k -n api,agent,worker,web \"pnpm dev:api\" \"pnpm dev:agent\" \"pnpm dev:worker\" \"pnpm dev:web\"",
     "dev:api": "node --import tsx --watch --env-file=.env apps/api/src/main.ts",
     "dev:agent": "bun --env-file=.env --watch apps/agent/src/main.ts",
     "dev:worker": "node --import tsx --watch --env-file=.env apps/worker/src/main.ts",

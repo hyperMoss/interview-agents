@@ -13,7 +13,7 @@ import { TextInput } from '@astryxdesign/core/TextInput';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { z } from 'zod';
 import { api } from './api';
-import { emptyResume, parseResumeDocument, resumeThemes, type ResumeDocument, type ResumeDraft } from '../../../packages/contracts/src/resume-document';
+import { emptyResume, parseResumeDocument, resumeLocales, resumeThemes, type ResumeDocument, type ResumeDraft } from '../../../packages/contracts/src/resume-document';
 import { resumeVersionSaveSchema } from '../../../packages/contracts/src/career';
 import example from '../../../packages/resume/example.json';
 import { resumeHtml } from '../../../packages/resume/src/render';
@@ -32,9 +32,13 @@ function download(filename: string, body: Blob) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 const themeLabels: Record<(typeof resumeThemes)[number], string> = { minimal: '简洁', navy: '深蓝', ats: 'ATS 黑白', teal: '松石', graphite: '石墨', editorial: '酒红', green: '绿色' };
+const localeLabels: Record<(typeof resumeLocales)[number], string> = { 'zh-CN': '中文', en: 'English' };
 /** The contract's theme list owns the allowed set, so resolve the reported value instead of casting it. */
 function knownTheme(value: string | undefined) {
   return resumeThemes.find(theme => theme === value) ?? null;
+}
+function knownLocale(value: string | undefined) {
+  return resumeLocales.find(locale => locale === value) ?? null;
 }
 const editorSchema = z.object({ label: z.string(), json: z.string(), revision: z.number().int().positive() });
 /** Keeps the open copy selected when switching to 投递附件 and back; the menu entry still opens the empty editor. */
@@ -192,7 +196,7 @@ function ResumeEditor({ draft, onCopy, copying, onDeleted, onLibrary, onPractice
     {notice ? <Banner role="alert" status="info" title={notice} endContent={notice.startsWith('已将') ? <Button label="查看投递附件" onClick={onLibrary} /> : undefined} /> : null}
     {[save.error, remove.error, exportPdf.error, publish.error].filter(Boolean).map((error, index) => <Banner role="alert" key={index} status="error" title={error?.message} />)}
     {pendingVersion ? <p role="status">投递版本“{pendingVersion.label}”的保存请求待确认。<Button isDisabled={busy} label="重试这个投递版本请求" onClick={() => publish.mutate()} /></p> : null}
-    <div className="resume-name-row"><Selector label="简历主题" value={preview.theme ?? 'minimal'} isDisabled={!parsed.data || busy} options={resumeThemes.map(value => ({ value, label: themeLabels[value] }))} onChange={value => { const theme = knownTheme(value); if (theme && parsed.data) setEditor({ ...editor, json: JSON.stringify({ ...parsed.data, theme }, null, 2) }); }} /><ConfirmAction title="重新读取已保存内容？" description="这会替换当前未保存的修改。可以先导出 JSON 或另存副本。" okText="重新读取" confirmVariant="primary" cancelText="保留编辑" onConfirm={async () => { const next = await api.resumeDraft(draft.id); setBase(next); setEditor({ label: next.label, json: JSON.stringify(next.document, null, 2), revision: next.revision }); }}><Button isDisabled={busy} label="重新读取" /></ConfirmAction><ConfirmAction title="删除这个 JSON 简历副本？" description="仅删除当前副本及本标签页草稿，其他副本、已保存的投递附件和旧任务仍然保留。" okText="删除副本" cancelText="保留" onConfirm={() => remove.mutateAsync()}><Button variant="destructive" isDisabled={busy} label="删除副本" /></ConfirmAction></div>
+    <div className="resume-name-row"><Selector label="简历主题" value={preview.theme ?? 'minimal'} isDisabled={!parsed.data || busy} options={resumeThemes.map(value => ({ value, label: themeLabels[value] }))} onChange={value => { const theme = knownTheme(value); if (theme && parsed.data) setEditor({ ...editor, json: JSON.stringify({ ...parsed.data, theme }, null, 2) }); }} /><Selector label="简历语言" value={preview.locale ?? 'zh-CN'} isDisabled={!parsed.data || busy} options={resumeLocales.map(value => ({ value, label: localeLabels[value] }))} onChange={value => { const locale = knownLocale(value); if (locale && parsed.data) setEditor({ ...editor, json: JSON.stringify({ ...parsed.data, locale }, null, 2) }); }} /><ConfirmAction title="重新读取已保存内容？" description="这会替换当前未保存的修改。可以先导出 JSON 或另存副本。" okText="重新读取" confirmVariant="primary" cancelText="保留编辑" onConfirm={async () => { const next = await api.resumeDraft(draft.id); setBase(next); setEditor({ label: next.label, json: JSON.stringify(next.document, null, 2), revision: next.revision }); }}><Button isDisabled={busy} label="重新读取" /></ConfirmAction><ConfirmAction title="删除这个 JSON 简历副本？" description="仅删除当前副本及本标签页草稿，其他副本、已保存的投递附件和旧任务仍然保留。" okText="删除副本" cancelText="保留" onConfirm={() => remove.mutateAsync()}><Button variant="destructive" isDisabled={busy} label="删除副本" /></ConfirmAction></div>
     <TabList value={tab} onChange={value => setTab(value === 'preview' ? 'preview' : 'split')} aria-label="简历编辑视图">
       <Tab id="resume-tab-split" value="split" label="编辑与预览" panelId="resume-panel-split" />
       <Tab id="resume-tab-preview" value="preview" label="完整预览" panelId="resume-panel-preview" />

@@ -472,6 +472,9 @@ a:hover { border-bottom-color: var(--theme-link-hover-border); }
   color: var(--theme-text-soft);
   min-width: 4.5em;
 }
+html[lang="en"] .resume-project-meta-label {
+  min-width: 5.8em;
+}
 .resume-project-meta-value {
   color: var(--theme-text);
 }

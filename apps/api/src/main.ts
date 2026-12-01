@@ -12,6 +12,7 @@ import { InterviewService } from './interviews';
 import { signedIdentity } from './auth';
 import { runtimeCapabilities } from './runtime-capabilities';
 import { checkReferenceRuntime } from '../../../packages/factory/src/runtime-check';
+import { migrateSqlite } from '../../../packages/database/src/migrate';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { memoryStorage } from 'multer';
 import { importResume } from './resume';
@@ -26,6 +27,7 @@ import { ResumeVersionsController, ResumeVersionService, RESUME_VERSIONS } from 
 import { ResumeDraftsController, ResumeDraftService, RESUME_DRAFTS } from './resume-drafts';
 await checkReferenceRuntime();
 const config = readApiConfig();
+await migrateSqlite(config.DATABASE_URL, 'app');
 function owner(req: Request) { return z.string().parse(req.headers['x-owner-id']); }
 function uuid(value: string) { const result = z.uuid().safeParse(value); if (!result.success) throw new BadRequestException('Invalid interview ID'); return result.data; }
 function sendPdf(res:Response,file:{filename:string;bytes:Buffer}){

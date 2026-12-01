@@ -1,5 +1,5 @@
 import { continueApprovedContacts } from './contact-continuation';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Badge, type BadgeVariant } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
@@ -13,15 +13,16 @@ import { Tab, TabList } from '@astryxdesign/core/TabList';
 import { TextArea } from '@astryxdesign/core/TextArea';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { Tokenizer } from '@astryxdesign/core/Tokenizer';
-import { type SearchSource } from '@astryxdesign/core/Typeahead';
+import { Typeahead, type SearchSource } from '@astryxdesign/core/Typeahead';
 import { ConfirmAction } from './ui/confirm-action';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   CAREER_MAX_BATCH_ITEMS, CAREER_MAX_POSTINGS, careerApprovalSchema, careerPostingPatchSchema, careerTaskCreateSchema,
   type BossSessionView, type CareerBatchItemView, type CareerTaskPostingView, type CareerTaskState, type CareerTaskView,
 } from '../../../packages/contracts/src/career';
-import { CAREER_DEFAULT_CITIES, CAREER_MAX_CITIES, findBossCity, searchBossCities } from '../../../packages/contracts/src/career-cities';
+import { CAREER_DEFAULT_CITY, findBossCity, searchBossCities } from '../../../packages/contracts/src/career-cities';
 import { personalizedPreparationPatchSchema, type PersonalizedQuestion } from '../../../packages/contracts/src/preparation';
+import { CAREER_SEARCH_PREFERENCES_KEY, careerSearchPreferencesSchema, type CareerSearchPreferences } from '../../../packages/contracts/src/workspace';
 import type { z } from 'zod';
 import type { roleFamilySchema } from '../../../packages/contracts/src/bank';
 import { api, ApiError, type CareerPreparationView } from './api';
@@ -33,6 +34,8 @@ import {
 } from './career-view';
 import { openResumeOriginal, saveBlob } from './resume-library';
 import type { Route } from './navigation';
+import { readSession, writeSession } from './storage';
+import { getWorkspaceSnapshot, subscribeWorkspace } from './workspace-store';
 import './career.css';
 
 export type CareerPracticeSeed = { role: string; resume: string; jobDescription: string; roleFamily: z.infer<typeof roleFamilySchema>; bankIds: string[] };
@@ -60,21 +63,14 @@ function cityLabel(name: string) {
   const city = findBossCity(name);
   return city ? `${city.name} · ${city.province}` : name;
 }
-function cityTagValues(items: TagItem[]) {
-  const seen = new Set<string>();
-  const values: string[] = [];
-  for (const item of items) {
-    if (!findBossCity(item.id) || seen.has(item.id)) continue;
-    seen.add(item.id);
-    values.push(item.id);
-  }
-  return values.slice(0, CAREER_MAX_CITIES);
+function singleCityValue(item: TagItem | null) {
+  return item && findBossCity(item.id) ? item.id : null;
 }
 /** Normalise and de-duplicate custom role directions; the token limit is enforced by the control. */
 function roleTagValues(items: TagItem[]) {
   const seen = new Map<string, string>();
   for (const item of items) {
-    const value = item.label.trim();
+    const value = item.label.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 40);
     if (!value) continue;
     const key = value.normalize('NFKC').toLowerCase();
     if (!seen.has(key)) seen.set(key, value);
@@ -84,10 +80,28 @@ function roleTagValues(items: TagItem[]) {
 function blacklistTagValues(items: TagItem[]) {
   const seen = new Set<string>();
   for (const item of items) {
-    const value = item.label.trim();
+    const value = item.label.trim().slice(0, 40);
     if (value) seen.add(value);
   }
   return [...seen].slice(0, 50);
+}
+function readCareerSearchPreferences(): CareerSearchPreferences | null {
+  const raw = readSession(CAREER_SEARCH_PREFERENCES_KEY);
+  if (!raw) return null;
+  try {
+    return careerSearchPreferencesSchema.parse(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+function writeCareerSearchPreferences(customRoleKeywords: string[], companyBlacklistKeywords: string[]) {
+  const payload = careerSearchPreferencesSchema.safeParse({
+    version: 1,
+    customRoleKeywords,
+    companyBlacklistKeywords,
+  });
+  if (!payload.success) return false;
+  return writeSession(CAREER_SEARCH_PREFERENCES_KEY, JSON.stringify(payload.data));
 }
 const tabLabels = { eligible: '可投递', needs_review: '需复核', excluded: '已排除', contacted: '已联系过' } as const;
 
@@ -188,16 +202,53 @@ function CareerLanding({ navigate, openModelSettings, openResumeLibrary }: {
   const versions = useQuery({ queryKey: ['resume-versions'], queryFn: api.resumeVersions });
   const tasks = useQuery({ queryKey: ['career-tasks'], queryFn: api.careerTasks, refetchInterval:5000 });
   const session = useSession();
+  const workspace = useSyncExternalStore(subscribeWorkspace, getWorkspaceSnapshot);
+  const [initialPreferences] = useState(() => readCareerSearchPreferences());
   const [resumeVersionId, setResumeVersionId] = useState<string | null>(null);
   const [roles, setRoles] = useState<Array<'fullstack' | 'agent_development'>>(['fullstack', 'agent_development']);
-  const [customRoles, setCustomRoles] = useState<string[]>([]);
-  const [cities, setCities] = useState<string[]>([...CAREER_DEFAULT_CITIES]);
+  const [customRoles, setCustomRoles] = useState<string[]>(() => initialPreferences?.customRoleKeywords ?? []);
+  const [selectedCity, setSelectedCity] = useState<string | null>(CAREER_DEFAULT_CITY);
   const [salary, setSalary] = useState(18000);
   const [preferAi, setPreferAi] = useState(true);
-  const [blacklist, setBlacklist] = useState<string[]>([]);
+  const [blacklist, setBlacklist] = useState<string[]>(() => initialPreferences?.companyBlacklistKeywords ?? []);
   const [useAi, setUseAi] = useState(false);
   const [acknowledged, setAcknowledged] = useState(false);
   const [error, setError] = useState('');
+  const preferencesHydratedRef = useRef(workspace.initialized);
+  const preferencesDirtyRef = useRef(false);
+  const preferencesRef = useRef({
+    customRoles: initialPreferences?.customRoleKeywords ?? [],
+    blacklist: initialPreferences?.companyBlacklistKeywords ?? [],
+  });
+
+  useEffect(() => {
+    if (!workspace.initialized || preferencesHydratedRef.current) return;
+    preferencesHydratedRef.current = true;
+    // Do not overwrite user edits made before async IndexedDB hydration completes.
+    if (preferencesDirtyRef.current) return;
+    const saved = readCareerSearchPreferences();
+    if (!saved) return;
+    preferencesRef.current = {
+      customRoles: saved.customRoleKeywords,
+      blacklist: saved.companyBlacklistKeywords,
+    };
+    setCustomRoles(saved.customRoleKeywords);
+    setBlacklist(saved.companyBlacklistKeywords);
+  }, [workspace.initialized]);
+
+  function updateCustomRoles(next: string[]) {
+    preferencesDirtyRef.current = true;
+    preferencesRef.current = { ...preferencesRef.current, customRoles: next };
+    setCustomRoles(next);
+    writeCareerSearchPreferences(next, preferencesRef.current.blacklist);
+  }
+
+  function updateBlacklist(next: string[]) {
+    preferencesDirtyRef.current = true;
+    preferencesRef.current = { ...preferencesRef.current, blacklist: next };
+    setBlacklist(next);
+    writeCareerSearchPreferences(preferencesRef.current.customRoles, next);
+  }
 
   const active = settings.data?.active ?? null;
   const version = versions.data?.find(item => item.id === resumeVersionId) ?? null;
@@ -212,12 +263,13 @@ function CareerLanding({ navigate, openModelSettings, openResumeLibrary }: {
 
   function start() {
     setError('');
+    const cities = selectedCity ? [selectedCity] : [];
     const policy = { roleTargets: roles, customRoleKeywords: customRoles, cities, salaryUpperMinCnyMonthly: salary, preferAiApplication: preferAi, companyBlacklistKeywords: blacklist };
     const parsed = careerTaskCreateSchema.safeParse(useAi
       ? { requestId: requestId(), resumeVersionId, modelConnectionId: active?.id ?? null, dataProcessingAcknowledged: acknowledged, policy }
       : { mode: 'preview', requestId: requestId(), policy });
     if (!parsed.success) {
-      setError('请选择简历版本与已启用的模型连接，勾选至少一个岗位方向和一个城市，并确认数据处理说明。');
+      setError('请选择简历版本与已启用的模型连接，勾选至少一个岗位方向并选择一个城市，并确认数据处理说明。');
       return;
     }
     create.mutate(parsed.data);
@@ -227,7 +279,7 @@ function CareerLanding({ navigate, openModelSettings, openResumeLibrary }: {
     useAi && !active ? '还没有启用自带模型连接。BOSS 求职不使用演示模式。' : '',
     useAi && !versions.data?.length ? '简历库还没有版本，请先上传原始简历。' : useAi && !resumeVersionId ? '请选择本任务固定的简历版本。' : '',
     !roles.length && !customRoles.length ? '至少选择或添加一个岗位方向。' : '',
-    !cities.length ? '至少选择一个城市。' : '',
+    !selectedCity ? '请选择一个城市。' : '',
     useAi && !acknowledged ? '请确认已了解数据处理说明。' : '',
   ].filter(Boolean);
 
@@ -265,28 +317,27 @@ function CareerLanding({ navigate, openModelSettings, openResumeLibrary }: {
         <CheckboxInput label="全栈开发" value={roles.includes('fullstack')} onChange={() => setRoles(toggle(roles, 'fullstack'))} />
         <CheckboxInput label="Agent / AI 应用开发" value={roles.includes('agent_development')} onChange={() => setRoles(toggle(roles, 'agent_development'))} />
       </fieldset>
-      <Tokenizer label="添加自定义岗位方向" placeholder="输入方向后按回车，例如：前端、Python、产品经理" value={customRoles.map(value => ({ id: value, label: value }))} searchSource={freeTextTags} debounceMs={0} hasCreate maxEntries={6} hasClear onChange={items => setCustomRoles(roleTagValues(items))} />
+      <Tokenizer label="添加自定义岗位方向" placeholder="输入方向后按回车，例如：前端、Python、产品经理" value={customRoles.map(value => ({ id: value, label: value }))} searchSource={freeTextTags} debounceMs={0} hasCreate maxEntries={6} hasClear onChange={items => updateCustomRoles(roleTagValues(items))} />
       <p className="career-muted">最多添加 6 个方向，每项 1–40 个字符；按回车添加，点标签上的 × 删除。与上方预设按“或”搜索，标题或 JD 包含任一自定义词即匹配方向，其余条件仍逐条核对。可取消全部预设，只用自定义方向。</p>
-      <Tokenizer
+      <Typeahead
           containerClassName="career-city-field"
-          label={`城市（多选，最多 ${CAREER_MAX_CITIES} 个）`}
-          description={`已选 ${cities.length}/${CAREER_MAX_CITIES} 个城市。搜索城市名或省份，例如：杭州、广东。只能从大陆城市列表中选择，不能自由输入。`}
+          label="城市（单选）"
+          description={`默认${CAREER_DEFAULT_CITY}。搜索城市名或省份，例如：杭州、广东。只能从大陆城市列表中选择，不能自由输入。`}
           placeholder="搜索城市或省份后选择"
-          value={cities.map(name => ({ id: name, label: cityLabel(name) }))}
+          value={selectedCity ? { id: selectedCity, label: cityLabel(selectedCity) } : null}
           searchSource={cityTags}
           width="100%"
           debounceMs={0}
-          maxEntries={CAREER_MAX_CITIES}
           hasClear
           emptySearchText="没有匹配的大陆城市；只能选择列表中的城市。"
-          status={cities.length ? undefined : { type: 'error', message: '至少选择一个城市。' }}
-          onChange={items => setCities(cityTagValues(items))}
+          status={selectedCity ? undefined : { type: 'error', message: '请选择一个城市。' }}
+          onChange={item => setSelectedCity(singleCityValue(item))}
         />
-      {!cities.length ? <p className="career-muted" role="status">至少选择一个城市；默认广州、深圳。街道、县、海外地点不在城市列表中，请选择对应的地级城市。</p> : null}
+      {!selectedCity ? <p className="career-muted" role="status">请选择一个城市；默认{CAREER_DEFAULT_CITY}。街道、县、海外地点不在城市列表中，请选择对应的地级城市。</p> : null}
       <NumberInput label="月薪区间上限至少（CNY/月，读到岗位后逐条核对）" min={1000} max={100000} step={1000} value={salary} onChange={value => setSalary(value)} />
       <p className="storage-note">15–25K 与 18–18K 视为达标，10–15K 不达标；面议、年薪、日薪与“20K 以上”等口径会进入需人工复核，不会自动换算。</p>
       <div className="career-fields"><Switch label="AI 应用方向加分（只在匹配质量相同时作为并列排序依据）" labelPosition="start" value={preferAi} onChange={setPreferAi} /></div>
-      <Tokenizer label="公司黑名单关键词（字面匹配，忽略大小写与全半角；命中即排除并显示原文）" placeholder="例如：人才服务、劳务派遣" value={blacklist.map(value => ({ id: value, label: value }))} searchSource={freeTextTags} debounceMs={0} hasCreate maxEntries={50} hasClear onChange={items => setBlacklist(blacklistTagValues(items))} />
+      <Tokenizer label="公司黑名单关键词（字面匹配，忽略大小写与全半角；命中即排除并显示原文）" placeholder="例如：人才服务、劳务派遣" value={blacklist.map(value => ({ id: value, label: value }))} searchSource={freeTextTags} debounceMs={0} hasCreate maxEntries={50} hasClear onChange={items => updateBlacklist(blacklistTagValues(items))} />
       <p className="storage-note">明确外包、驻场或劳务派遣会被排除；雇佣关系未知会进入需复核，不会默认视为直招。</p>
     </div>
 

@@ -212,7 +212,7 @@ export class CareerWorker {
         }
         const message = error instanceof Error ? error.message.slice(0, 300) : 'UNKNOWN';
         // A failed work row must leave its task in an honest, recoverable state instead of a silent active phase.
-        if (work.task_id && work.kind !== 'purge' && work.kind !== 'session') {
+        if (work.task_id && work.kind === 'scan') {
           await this.store.setTaskState(work.task_id, { status: 'failed', error: `本步执行失败：${message}。已保留输入，可重试生成；不会外发任何内容。`, incrementRevision: true });
         }
         await this.store.finishWork(work.id, work.lease_generation, 'failed', message);
@@ -518,22 +518,31 @@ export class CareerWorker {
     if(contact.state==='dispatching'){
       await this.store.settleContact(work,contact,{state:'unknown',reason:'worker_interrupted',evidence:[{observedAt:new Date().toISOString(),url:contact.posting_snapshot.url,summary:'此前点击执行者中断，结果保持未知，不重试。'}]});return;
     }
-    const browser=await this.browserFor(work.owner);
-    if(await this.requireReadySession(work.owner,contact.task_id,null)){
-      await this.store.settleContact(work,contact,{state:'failed',reason:'session_not_ready',evidence:[{observedAt:new Date().toISOString(),url:contact.posting_snapshot.url,summary:'本机 BOSS 会话未就绪，未点击立即沟通。'}]});
-      await this.store.finishWork(work.id,work.lease_generation,'failed','session_not_ready');
-      return;
-    }
-    if(!(await this.admit(work,browser)))return;
-    const paced=await this.waitForDeliveryPace(work,async()=>{
-      if(!(await this.store.workStillOwned(work.id,work.lease_generation)))return false;
-      const [current,task,session]=await Promise.all([this.store.contact(work.owner,contact.id),this.store.taskForWork(contact.task_id),this.store.session(work.owner)]);
-      return current?.state==='queued'&&task?.status==='active'&&session?.state==='ready'&&session.profile_generation===contact.session_generation&&session.account_marker===contact.account_marker;
-    });
-    if(!(await this.admit(work,browser)))return;
-    if(!paced||!(await this.store.beginContact(work,contact))){
-      await this.store.settleContact(work,contact,{state:'failed',reason:'approval_session_changed',evidence:[{observedAt:new Date().toISOString(),url:contact.posting_snapshot.url,summary:'原批准的 BOSS 会话或账号已变化，未点击立即沟通。'}]});
-      await this.store.finishWork(work.id,work.lease_generation,'failed','approval_session_changed');
+    let browser:BossBrowser;
+    try{
+      browser=await this.browserFor(work.owner);
+      if(await this.requireReadySession(work.owner,contact.task_id,null)){
+        await this.store.settleContact(work,contact,{state:'failed',reason:'session_not_ready',evidence:[{observedAt:new Date().toISOString(),url:contact.posting_snapshot.url,summary:'本机 BOSS 会话未就绪，未点击立即沟通。'}]});
+        await this.store.finishWork(work.id,work.lease_generation,'failed','session_not_ready');
+        return;
+      }
+      if(!(await this.admit(work,browser)))return;
+      const paced=await this.waitForDeliveryPace(work,async()=>{
+        if(!(await this.store.workStillOwned(work.id,work.lease_generation)))return false;
+        const [current,task,session]=await Promise.all([this.store.contact(work.owner,contact.id),this.store.taskForWork(contact.task_id),this.store.session(work.owner)]);
+        return current?.state==='queued'&&task?.status==='active'&&session?.state==='ready'&&session.profile_generation===contact.session_generation&&session.account_marker===contact.account_marker;
+      });
+      if(!(await this.admit(work,browser)))return;
+      if(!paced||!(await this.store.beginContact(work,contact))){
+        await this.store.settleContact(work,contact,{state:'failed',reason:'approval_session_changed',evidence:[{observedAt:new Date().toISOString(),url:contact.posting_snapshot.url,summary:'原批准的 BOSS 会话或账号已变化，未点击立即沟通。'}]});
+        await this.store.finishWork(work.id,work.lease_generation,'failed','approval_session_changed');
+        return;
+      }
+    }catch(error){
+      if(error instanceof CareerWorkRetry||error instanceof BrowserUnavailable)throw error;
+      const detail=error instanceof Error?error.message.slice(0,200):'UNKNOWN';
+      await this.store.settleContact(work,contact,{state:'failed',reason:'pre_dispatch_error',evidence:[{observedAt:new Date().toISOString(),url:contact.posting_snapshot.url,summary:`点击前执行失败（${detail}），未点击立即沟通。`}]});
+      await this.store.finishWork(work.id,work.lease_generation,'failed',detail);
       return;
     }
     const guard:EffectGuard={stillAllowed:async()=>{
@@ -545,17 +554,19 @@ export class CareerWorker {
       return current?.state==='dispatching'&&task?.status==='active'&&session?.state==='ready'&&session.profile_generation===contact.session_generation&&session.account_marker===contact.account_marker;
     }};
     let result:Awaited<ReturnType<BossBrowser['clickPresetGreeting']>>;
-    try{result=await browser.clickPresetGreeting({postingUrl:contact.posting_snapshot.url,sitePostingId:contact.posting_snapshot.sitePostingId},guard);}
-    catch(error){
+    try{
+      result=await browser.clickPresetGreeting({postingUrl:contact.posting_snapshot.url,sitePostingId:contact.posting_snapshot.sitePostingId},guard);
+    }catch(error){
       await this.store.settleContact(work,contact,{state:'unknown',reason:'actor_interrupted',evidence:[{observedAt:new Date().toISOString(),url:contact.posting_snapshot.url,summary:'点击执行者异常退出，结果保持未知，不自动重试。'}]});
-      if(error instanceof BrowserUnavailable)await this.pauseForBrowser(work,error);return;
-    }finally{
-      await this.scheduleNextDelivery(work.owner);
+      await this.scheduleNextDelivery(work.owner).catch(()=>{});
+      if(error instanceof BrowserUnavailable)await this.pauseForBrowser(work,error);
+      return;
     }
     if(result.session)await this.persistSession(work.owner,contact.task_id,result.session);
     await this.store.settleContact(work,contact,result);
     if(result.state==='failed')await this.store.finishWork(work.id,work.lease_generation,'failed',result.reason);
     else if(result.state==='unknown')await this.store.finishWork(work.id,work.lease_generation,'completed',result.reason);
+    await this.scheduleNextDelivery(work.owner).catch(()=>{});
   }
 
   // ---------- delivery ----------

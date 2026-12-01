@@ -12,11 +12,12 @@ export function resumeFromText(input: { filename: string; text: string; warnings
 }
 
 export function resumeText(document: ResumeDocument): string {
+  const sep = document.locale === 'en' ? ': ' : '：';
   return document.order.flatMap(section => {
     switch (section) {
-      case 'header': return [document.name, document.title, document.experience, ...document.contactMethod.items.map(item => [item.label, item.value].filter(Boolean).join('：'))];
+      case 'header': return [document.name, document.title, document.experience, ...document.contactMethod.items.map(item => [item.label, item.value].filter(Boolean).join(sep))];
       case 'summary': return document.summary.items;
-      case 'skills': return document.skills.map(item => [item.level, item.content].filter(Boolean).join('：'));
+      case 'skills': return document.skills.map(item => [item.level, item.content].filter(Boolean).join(sep));
       case 'work': return document.work.flatMap(item => [item.company, item.position, item.date, ...item.summary]);
       case 'projects': return document.projects.flatMap(item => [item.name, item.date, item.background ?? '', item.techStack ?? '', item.role ?? '', ...item.summary]);
       case 'education': return document.education.flatMap(item => [item.institution, item.degree, item.date]);

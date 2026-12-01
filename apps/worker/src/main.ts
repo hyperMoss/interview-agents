@@ -1,9 +1,11 @@
 import { Worker } from 'bullmq';
 import { readWorkerConfig } from '../../../packages/config/src/index';
+import { migrateSqlite } from '../../../packages/database/src/migrate';
 import { redisConnection } from '../../../packages/jobs/src/queue';
 import { GenerationWorker } from './worker';
 import { CareerWorker } from './career-worker';
 const config = readWorkerConfig();
+await migrateSqlite(config.DATABASE_URL, 'app');
 const runner = new GenerationWorker(config);
 const career = new CareerWorker(config);
 const wakeup = config.REDIS_URL ? new Worker('interview-generation', async () => { await runner.tick(); }, { connection: redisConnection(config.REDIS_URL), concurrency: 1 }) : null;

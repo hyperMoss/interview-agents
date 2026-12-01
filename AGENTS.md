@@ -11,3 +11,10 @@
 真实环境文件和简历资料不进入公开报告或经验库。测试固定 fixture 不代表真实用户经历或多个已交付项目。
 
 算法编程练习、Hot 100 选题或解法复盘时，读取 `skills/algorithm-practice/SKILL.md`。网页、题单工具与 skill 共用同一份题目数据。
+
+## 6. Multi-Agent Routing (Antigravity + Codex)
+
+- 默认由当前 Antigravity (agy) 负责：需求拆解、架构方案设计、跨文件/跨仓库阅读理解、进度协调与最终验收。
+- 以下任务优先委派给 Codex（模型优先选 `gpt-6.2-sol`）：复杂 Bug 根因定位与修复、核心逻辑编写/重构、单元测试编写与修复、合并前独立 Code Review。
+- 委派方式：始终使用 T3 Code 的 `delegate_task` 工具，且固定使用 `mode: "async"`；发起委派后立即结束当前轮次，等待子任务完成自动唤醒，不要同步轮询等待。
+- 兜底：若当前会话未暴露 `delegate_task` 工具，再改用终端 `codex exec` 执行，并明确告知我。

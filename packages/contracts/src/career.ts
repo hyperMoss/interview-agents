@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { difficultySchema, roleFamilySchema } from './bank';
 import { CAREER_MAX_CITIES, careerCitySchema } from './career-cities';
 
-export { CAREER_DEFAULT_CITIES, CAREER_MAX_CITIES, bossCities, bossCityCode, bossCitySchema, bossCitySnapshot, careerCityNames, careerCitySchema, findBossCity, searchBossCities, type BossCity } from './career-cities';
+export { CAREER_DEFAULT_CITIES, CAREER_DEFAULT_CITY, CAREER_MAX_CITIES, bossCities, bossCityCode, bossCitySchema, bossCitySnapshot, careerCityNames, careerCitySchema, findBossCity, searchBossCities, type BossCity } from './career-cities';
 
 // Shared candidate-side BOSS career contracts. JD, resume, company and page text are
 // untrusted data; these schemas describe observations and decisions, never instructions.

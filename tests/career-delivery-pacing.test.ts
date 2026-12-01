@@ -7,6 +7,8 @@ import { CareerService } from '../apps/api/src/career';
 import type { BossBrowser } from '../apps/worker/src/boss-browser';
 import { ResumeFileStore } from '../packages/career/src/storage';
 import { openDatabase } from '../packages/database/src/client';
+import { migrateSqlite } from '../packages/database/src/migrate';
+import { sqliteClient } from '../packages/database/src/sqlite';
 import { digest, textSha256 } from '../packages/career/src/domain';
 import { evaluatePosting } from '../packages/career/src/filters';
 import {
@@ -517,6 +519,91 @@ describe('career delivery pacing', () => {
       await worker1.close().catch(() => {});
       await worker2?.close().catch(() => {});
       await api.close();
+    }
+  });
+
+  it('isolates pre-dispatch errors in runPresetContact so the task stays active and the contact can be retried', async () => {
+    const owner = crypto.randomUUID();
+    const clock = 200_000;
+    const events: Array<{ kind: string; sitePostingId: string; at: number }> = [];
+    const worker = new CareerWorker(
+      { ...workerConfig(), DATABASE_URL: TEST_DATABASE, CAREER_LOCAL_DATA_DIR: dataDir, BOSS_AUTOMATION: 'enabled' },
+      {
+        browserFor: () => createStubBrowser(events, () => clock),
+        deliveryDelayMs: () => 1000,
+        now: () => clock,
+        sleep: async () => {},
+      },
+    );
+    const originalNextDeliveryAfter = worker.store.nextDeliveryAfter.bind(worker.store);
+    try {
+      const { task, seeded } = await seedOwnerTask(worker, owner, 1);
+      await worker.store.approveContacts(owner, task.id, {
+        requestId: crypto.randomUUID(),
+        expectedTaskRevision: task.revision,
+        items: [{ taskPostingId: seeded[0]!.taskPostingId, snapshotHash: seeded[0]!.snapshotHash }],
+      });
+
+      worker.store.nextDeliveryAfter = async () => {
+        throw new Error('no such table: app_career_delivery_pacing');
+      };
+      await worker.tick();
+
+      expect(events.filter(event => event.kind === 'preset_contact')).toHaveLength(0);
+      const taskAfterFailure = await worker.store.getTask(owner, task.id);
+      expect(taskAfterFailure?.status).toBe('active');
+      expect(taskAfterFailure?.phase).toBe('review');
+      expect(taskAfterFailure?.error).toBeNull();
+
+      const contactsAfterFailure = await worker.store.contacts(owner, task.id);
+      expect(contactsAfterFailure).toHaveLength(1);
+      const failedContact = contactsAfterFailure[0]!;
+      expect(failedContact.state).toBe('failed');
+      expect(failedContact.reason).toBe('pre_dispatch_error');
+      expect(failedContact.evidence.length).toBeGreaterThan(0);
+      expect(await worker.store.applicationState(owner, failedContact.posting_id)).toBe('conversation_failed');
+
+      const works = await worker.store.pool.query(
+        "SELECT status, failure FROM app_career_work WHERE owner=$1 AND kind='delivery' AND payload->>'contactId'=$2",
+        [owner, failedContact.id],
+      );
+      expect(works.rows[0]).toMatchObject({ status: 'failed', failure: 'no such table: app_career_delivery_pacing' });
+
+      worker.store.nextDeliveryAfter = originalNextDeliveryAfter;
+      await worker.store.retryContact(owner, task.id, failedContact.id, {
+        requestId: crypto.randomUUID(),
+        expectedUpdatedAt: failedContact.updated_at.toISOString(),
+      });
+      await worker.tick();
+
+      expect(events.filter(event => event.kind === 'preset_contact')).toHaveLength(1);
+      const contactsAfterRetry = await worker.store.contacts(owner, task.id);
+      expect(contactsAfterRetry[0]?.state).toBe('confirmed');
+    } finally {
+      worker.store.nextDeliveryAfter = originalNextDeliveryAfter;
+      await worker.store.pool.query("UPDATE app_career_work SET status='cancelled' WHERE owner=$1 AND status IN ('queued','processing')", [owner]).catch(() => {});
+      await worker.close();
+    }
+  });
+
+  it('runs concurrent migrateSqlite calls safely and creates missing app_career_delivery_pacing', async () => {
+    const dbUrl = `file:${join(dataDir, 'concurrent-migrate.sqlite')}`;
+    await migrateSqlite(dbUrl, 'app');
+    const client = sqliteClient(dbUrl);
+    try {
+      client.exec('DROP TABLE app_career_delivery_pacing');
+    } finally {
+      client.close();
+    }
+
+    await Promise.all([migrateSqlite(dbUrl, 'app'), migrateSqlite(dbUrl, 'app')]);
+
+    const verifyClient = sqliteClient(dbUrl);
+    try {
+      const row = verifyClient.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='app_career_delivery_pacing'").get();
+      expect(row).toEqual({ name: 'app_career_delivery_pacing' });
+    } finally {
+      verifyClient.close();
     }
   });
 });
