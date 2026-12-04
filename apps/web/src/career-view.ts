@@ -10,6 +10,10 @@ import type { PersonalizedPreparation, PersonalizedQuestion } from '../../../pac
 export type CareerDisposition = z.infer<typeof careerDispositionSchema>;
 export type CareerReasonCode = z.infer<typeof careerReasonCodeSchema>;
 export type CareerPauseReason = z.infer<typeof careerPauseReasonSchema>;
+
+export function taskPauseRequiresSessionReady(reason: CareerPauseReason): boolean {
+  return reason === 'login_required' || reason === 'verification_required' || reason === 'site_restricted';
+}
 export type CareerConversationState = z.infer<typeof careerConversationStateSchema>;
 export type CareerAttachmentState = z.infer<typeof careerAttachmentStateSchema>;
 export type CareerBatchState = z.infer<typeof careerBatchStateSchema>;

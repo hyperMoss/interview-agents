@@ -57,6 +57,8 @@ export type ManagedLocator = {
 export type ManagedRequest = {
   url(): string;
   method(): string;
+  isNavigationRequest?(): boolean;
+  frame?(): object;
   /** Declared request headers, read only for the body content type of a search submit. */
   headers(): Record<string, string>;
   /** Form body of a submit, projected into the four bounded search fields and then discarded. */
@@ -86,9 +88,13 @@ export type ManagedPage = {
   /** The driver's own request/response events: registered before the initial navigation and every action, so
    *  a capture is always tied to the action that caused it. */
   on(event: 'request', listener: (request: ManagedRequest) => void): unknown;
+  on(event: 'requestfailed', listener: (request: ManagedRequest) => void): unknown;
   on(event: 'response', listener: (response: ManagedResponse) => void): unknown;
+  off(event: 'framenavigated', listener: (frame: unknown) => void): unknown;
   off(event: 'request', listener: (request: ManagedRequest) => void): unknown;
+  off(event: 'requestfailed', listener: (request: ManagedRequest) => void): unknown;
   off(event: 'response', listener: (response: ManagedResponse) => void): unknown;
+  off(event: 'close', listener: () => void): unknown;
   once(event: 'close', listener: () => void): unknown;
   bringToFront(): Promise<void>;
   click(selector: string, options?: { timeout?: number }): Promise<void>;
@@ -110,6 +116,12 @@ export type ActionStage = 'navigation' | 'pre_click' | 'post_click';
 
 /** A locally latched pause: automation stays stopped until the owner watches the page and explicitly re-checks. */
 export type PauseReason = 'login_required' | 'verification_required' | 'restricted' | 'navigation_loop';
+
+export type LatchedPause = {
+  reason: PauseReason;
+  sessionState: 'login_required' | 'verification_required' | 'restricted';
+  detail: string;
+};
 
 /** Explicit lifecycle result of one open. It records whether the browser and its single initial navigation
  *  were established; it never infers that from the page URL, because a navigation can commit and still fail. */
@@ -337,7 +349,7 @@ export function liveBossProfile(origin: string): RenderedBossProfile {
     postingUrl: sitePostingId => `${origin}/job_detail/${encodeURIComponent(sitePostingId)}.html`,
     selectors: {
       loginIndicator: ".login-form, .sign-form, li.nav-sign a, a.header-login-btn, a[ka='403_login']",
-      verificationIndicator: '.captcha, iframe[src*="captcha"], [class*="verify"], [class*="geetest"]',
+      verificationIndicator: '.captcha, iframe[src*="captcha"], iframe[src*="verify"], .verify-slider, .verify-box, .verify-dialog, [class*="geetest"]',
       readyIndicator: 'li.nav-figure .label-text, li.nav-figure img, [class*="user-nav"], [class*="header-user"]',
       accountMarker: '[data-uid], [data-userid]',
       resultCard: 'li.job-card-wrapper, .job-list-box li',
@@ -420,6 +432,29 @@ const PANE_WAIT_MS = 5000;
 // A navigation this actor caused (goto/select/click) is not evidence of a site-side loop.
 const SELF_NAVIGATION_WINDOW_MS = 3000;
 
+export function navigationLoopStatus(samples: ReadonlyArray<{ at: number; path: string }>, now: number) {
+  const recent = samples.filter(sample => now - sample.at <= LOOP_WINDOW_MS);
+  const counts = new Map<string, number>();
+  let maxRepeated = 0;
+  for (const sample of recent) {
+    const count = (counts.get(sample.path) ?? 0) + 1;
+    counts.set(sample.path, count);
+    if (count > maxRepeated) maxRepeated = count;
+  }
+  const looping = recent.length >= LOOP_NAVIGATION_LIMIT || maxRepeated >= LOOP_SAME_PATH_LIMIT;
+  return { recent, total: recent.length, maxRepeated, looping };
+}
+
+function normalizeNavUrl(raw: string) {
+  try {
+    const parsed = new URL(raw);
+    parsed.hash = '';
+    return parsed.toString();
+  } catch {
+    return raw;
+  }
+}
+
 /** Observed safety page paths. Only these exact passport paths are treated as verification. */
 const SAFETY_PATH = /^\/web\/passport\/zp\/(?:security|verify|slide|captcha)/i;
 const LIMIT_NOTICES = ['访问过于频繁', '操作过于频繁', '请求过于频繁', '次数已达上限', '访问受限', '异常访问'];
@@ -499,6 +534,15 @@ export class BossBrowser {
   private initialNavigation: OpenLifecycle['initialNavigation'] = 'not_required';
   private pause: { reason: PauseReason; detail: string } | null = null;
   private navigations: Array<{ at: number; path: string }> = [];
+  private readonly pendingDocumentRequests = new Set<ManagedRequest>();
+  private documentNavigationGeneration = 0;
+  private browserGeneration = 0;
+  private navPage: ManagedPage | null = null;
+  private navRequestHandler: ((request: ManagedRequest) => void) | null = null;
+  private navRequestFailedHandler: ((request: ManagedRequest) => void) | null = null;
+  private navFrameHandler: ((frame: unknown) => void) | null = null;
+  private navCloseHandler: (() => void) | null = null;
+  private programNavigationDepth = 0;
   private lastProgramActionAt = 0;
   // Response evidence of the read-only scan: one serialized action at a time, and one bounded capture list.
   private observer: BossResponseObserver | null = null;
@@ -516,6 +560,13 @@ export class BossBrowser {
 
   get engine() {
     return this.activeEngine;
+  }
+
+  get latchedPause(): LatchedPause | null {
+    if (!this.pause) return null;
+    const { reason, detail } = this.pause;
+    const sessionState = reason === 'login_required' || reason === 'verification_required' ? reason : 'restricted';
+    return { reason, sessionState, detail };
   }
 
   /** True while this actor holds the profile lease, i.e. a check may assert ownership without launching. */
@@ -737,39 +788,99 @@ export class BossBrowser {
     if (this.pause) throw this.pausedError(stage);
   }
 
-  /** Counts only main-frame navigations this actor did not cause, so a JS loop is reported honestly. */
+  private async runProgramNavigation<T>(action: () => Promise<T>): Promise<T> {
+    const generation = this.browserGeneration;
+    this.programNavigationDepth += 1;
+    this.lastProgramActionAt = Date.now();
+    try {
+      return await action();
+    } finally {
+      if (generation === this.browserGeneration) {
+        this.lastProgramActionAt = Date.now();
+        this.programNavigationDepth = Math.max(0, this.programNavigationDepth - 1);
+      }
+    }
+  }
+
+  /** Counts main-frame document navigations outside the actor's own navigation window. */
   private recordNavigation(page: ManagedPage) {
-    if (Date.now() - this.lastProgramActionAt <= SELF_NAVIGATION_WINDOW_MS) return;
+    const now = Date.now();
+    if (this.programNavigationDepth > 0 || now - this.lastProgramActionAt <= SELF_NAVIGATION_WINDOW_MS) return;
     let path = '';
     try {
       path = new URL(page.url()).pathname;
     } catch {
       return;
     }
-    const now = Date.now();
     this.navigations.push({ at: now, path });
-    this.navigations = this.navigations.filter(sample => now - sample.at <= LOOP_WINDOW_MS);
-    const repeated = this.navigations.filter(sample => sample.path === path).length;
-    if (this.navigations.length >= LOOP_NAVIGATION_LIMIT || repeated >= LOOP_SAME_PATH_LIMIT) {
-      this.markPaused('navigation_loop', `12 秒内主框架自行跳转 ${this.navigations.length} 次（同一路径 ${repeated} 次），已停止程序动作并保留当前页；页面自身的脚本可能仍在跳转，请人工确认后显式检查恢复。`);
+    const status = navigationLoopStatus(this.navigations, now);
+    this.navigations = status.recent;
+    if (status.looping) {
+      this.markPaused('navigation_loop', `12 秒内主框架自行跳转 ${status.total} 次（同一路径 ${status.maxRepeated} 次），已停止程序动作并保留当前页；页面自身的脚本可能仍在跳转，请人工确认后显式检查恢复。`);
     }
+  }
+
+  private detachNav() {
+    this.pendingDocumentRequests.clear();
+    if (this.navRequestHandler) this.navPage?.off('request', this.navRequestHandler);
+    if (this.navRequestFailedHandler) this.navPage?.off('requestfailed', this.navRequestFailedHandler);
+    if (this.navFrameHandler) this.navPage?.off('framenavigated', this.navFrameHandler);
+    if (this.navCloseHandler) this.navPage?.off('close', this.navCloseHandler);
+    this.navPage = null;
+    this.navRequestHandler = null;
+    this.navRequestFailedHandler = null;
+    this.navFrameHandler = null;
+    this.navCloseHandler = null;
   }
 
   /** Adopts the one page this actor manages, tracks its main-frame navigations and observes its business
    *  responses. The observation is registered here, before the initial navigation and before any action, so a
    *  capture is always tied to the action that caused it. */
   private adoptPage(page: ManagedPage) {
+    this.detachNav();
     this.page = page;
     this.navigations = [];
-    page.on('framenavigated', frame => {
-      if (frame === page.mainFrame()) this.recordNavigation(page);
-    });
-    this.attachApi(page);
-    page.once('close', () => {
-      if (this.page === page) this.page = null;
+    this.documentNavigationGeneration += 1;
+    const onNavRequest = (request: ManagedRequest) => {
+      if (typeof request.isNavigationRequest !== 'function' || !request.isNavigationRequest()) return;
+      if (typeof request.frame !== 'function') return;
+      try {
+        if (request.frame() !== page.mainFrame()) return;
+      } catch {
+        return;
+      }
+      this.pendingDocumentRequests.add(request);
+    };
+    const onNavRequestFailed = (request: ManagedRequest) => {
+      this.pendingDocumentRequests.delete(request);
+    };
+    const onFrameNavigated = (frame: unknown) => {
+      if (frame !== page.mainFrame()) return;
+      if (!this.pendingDocumentRequests.size) return;
+      const currentUrl = normalizeNavUrl(page.url());
+      const matched = Array.from(this.pendingDocumentRequests).some(request => normalizeNavUrl(request.url()) === currentUrl);
+      if (!matched) return;
+      this.pendingDocumentRequests.clear();
+      this.documentNavigationGeneration += 1;
+      this.recordNavigation(page);
+    };
+    const onClose = () => {
+      this.page = null;
+      this.documentNavigationGeneration += 1;
+      this.detachNav();
       this.closeObserver();
       this.detachApi();
-    });
+    };
+    page.on('request', onNavRequest);
+    page.on('requestfailed', onNavRequestFailed);
+    page.on('framenavigated', onFrameNavigated);
+    page.once('close', onClose);
+    this.navPage = page;
+    this.navRequestHandler = onNavRequest;
+    this.navRequestFailedHandler = onNavRequestFailed;
+    this.navFrameHandler = onFrameNavigated;
+    this.navCloseHandler = onClose;
+    this.attachApi(page);
   }
 
   // ---------- response evidence ----------
@@ -900,15 +1011,19 @@ export class BossBrowser {
   private async managePage(context: ManagedContext): Promise<ManagedPage> {
     const managed = this.page && !this.page.isClosed() ? this.page : null;
     if (managed) return managed;
+    const generation = this.browserGeneration;
     const opened = context.pages().filter(page => !page.isClosed());
     const page = opened.find(candidate => loadedDocument(candidate.url())) ?? opened[0] ?? (await context.newPage());
+    if (generation !== this.browserGeneration) {
+      await page.close().catch(() => {});
+      throw new BrowserUnavailable('SESSION_PAGE_NOT_READY', 'Browser closed before page could be adopted');
+    }
     this.adoptPage(page);
     if (!loadedDocument(page.url())) {
-      this.lastProgramActionAt = Date.now();
       // One known site entry page, opened once: the explicit open never re-checks the site home page.
       this.initialNavigation = 'performed';
       try {
-        await page.goto(this.options.profile.entryUrl, { waitUntil: 'domcontentloaded', timeout: NAVIGATION_TIMEOUT_MS });
+        await this.runProgramNavigation(() => page.goto(this.options.profile.entryUrl, { waitUntil: 'domcontentloaded', timeout: NAVIGATION_TIMEOUT_MS }));
       } catch (error) {
         // The URL can commit before `domcontentloaded` is awaited, so a rejected initial navigation is a
         // lifecycle failure regardless of the current address; the caller must not report it as opened.
@@ -960,18 +1075,13 @@ export class BossBrowser {
     return LIMIT_NOTICES.find(notice => text.includes(notice)) ?? null;
   }
 
-  /** Self-initiated main-frame navigations still inside the diagnostic window. */
-  private recentNavigations() {
-    const now = Date.now();
-    this.navigations = this.navigations.filter(sample => now - sample.at <= LOOP_WINDOW_MS);
-    return this.navigations;
-  }
-
   /** Reads the managed page without ever navigating or lifting a latch. Detection is always live. */
   private async observePage(page: ManagedPage): Promise<ObservedSession> {
     const selectors = this.options.profile.selectors;
     const loopPause = this.pause?.reason === 'navigation_loop' ? this.pause : null;
-    if (loopPause && this.recentNavigations().length) {
+    const status = navigationLoopStatus(this.navigations, Date.now());
+    this.navigations = status.recent;
+    if (loopPause && status.looping) {
       return { state: 'restricted', detail: loopPause.detail, accountMarker: null, engine: this.activeEngine, humanWindow: this.headedLabel ? 'open' : 'none', limitation: this.limitation() };
     }
     let path = '';
@@ -1026,13 +1136,20 @@ export class BossBrowser {
     throw this.pausedError(stage);
   }
 
+  private latchedSessionObservation(latched: LatchedPause): ObservedSession {
+    return {
+      state: latched.sessionState, detail: latched.detail, accountMarker: null,
+      engine: this.activeEngine, humanWindow: this.headedLabel ? 'open' : 'none', limitation: this.limitation(),
+    };
+  }
+
   /** Blocking evidence the actor can prove without navigating: an existing latch, or a login, verification
    *  or limit page the current document shows. A page it cannot classify is not evidence of either. */
   private async pauseEvidence(page: ManagedPage): Promise<ObservedSession | null> {
     const observed = await this.observePage(page).catch(() => null);
     if (observed && (observed.state === 'login_required' || observed.state === 'verification_required' || observed.state === 'restricted')) return observed;
-    if (!this.pause) return null;
-    return observed ?? { state: 'restricted', detail: this.pause.detail, accountMarker: null, engine: this.activeEngine, humanWindow: this.headedLabel ? 'open' : 'none', limitation: this.limitation() };
+    const latched = this.latchedPause;
+    return latched ? this.latchedSessionObservation(latched) : null;
   }
 
   /** A navigation or read failure is re-read on the page it left behind. Only independently observed block
@@ -1105,9 +1222,24 @@ export class BossBrowser {
   async checkSession(): Promise<ObservedSession> {
     const page = this.page;
     if (!page || page.isClosed()) return this.absentObservation();
+    const navGenBefore = this.documentNavigationGeneration;
     try {
       const observed = await this.observePage(page);
-      if (observed.state === 'ready') this.pause = null;
+      if (this.page !== page || page.isClosed()) return this.absentObservation();
+      const status = navigationLoopStatus(this.navigations, Date.now());
+      this.navigations = status.recent;
+      const navigatedDuringCheck = this.documentNavigationGeneration !== navGenBefore || this.pendingDocumentRequests.size > 0;
+      if (observed.state === 'ready') {
+        if (this.pause?.reason === 'navigation_loop' && (status.looping || navigatedDuringCheck)) {
+          return this.latchedSessionObservation(this.latchedPause!);
+        }
+        if (navigatedDuringCheck) {
+          return { state: 'unavailable', detail: '检查期间页面发生跳转，请待页面稳定后再重新检查。', accountMarker: null, engine: this.activeEngine, humanWindow: this.headedLabel ? 'open' : 'none', limitation: this.limitation() };
+        }
+        this.pause = null;
+        this.navigations = [];
+        this.pendingDocumentRequests.clear();
+      }
       return observed;
     } catch (error) {
       return this.unavailableObservation(error);
@@ -1244,8 +1376,7 @@ export class BossBrowser {
         href=destination.toString();
       }
       if (!href) throw new BrowserUnavailable('SITE_PROOF_UNVERIFIED','站内简历入口缺失。');
-      this.lastProgramActionAt = Date.now();
-      try { await page.goto(new URL(href,origin).toString(),{waitUntil:'domcontentloaded',timeout:NAVIGATION_TIMEOUT_MS}); }
+      try { await this.runProgramNavigation(() => page.goto(new URL(href,origin).toString(),{waitUntil:'domcontentloaded',timeout:NAVIGATION_TIMEOUT_MS})); }
       catch(error){await this.pageFailure(page,error,'navigation');}
     }
     await this.requireActable(page, 'navigation');
@@ -1260,7 +1391,11 @@ export class BossBrowser {
   }
 
   async closeBrowser() {
+    this.browserGeneration += 1;
+    this.documentNavigationGeneration += 1;
+    this.detachNav();
     this.navigations = [];
+    this.programNavigationDepth = 0;
     this.lastProgramActionAt = 0;
     this.closeObserver();
     this.detachApi();
@@ -1300,15 +1435,16 @@ export class BossBrowser {
     await this.requireActable(page, 'pre_click');
     const locator = page.locator(selector).first();
     if ((await locator.count()) === 0) throw new BrowserUnavailable('NATIVE_FILTER_UNVERIFIED', `Native control not found: ${selector}`);
-    this.lastProgramActionAt = Date.now();
     try {
-      await locator.selectOption({ label }).catch(async () => {
-        await locator.selectOption(label).catch(() => {
-          throw new BrowserUnavailable('NATIVE_FILTER_UNVERIFIED', `Native control ${selector} could not select ${label}`);
+      await this.runProgramNavigation(async () => {
+        await locator.selectOption({ label }).catch(async () => {
+          await locator.selectOption(label).catch(() => {
+            throw new BrowserUnavailable('NATIVE_FILTER_UNVERIFIED', `Native control ${selector} could not select ${label}`);
+          });
         });
+        // Native controls may submit and navigate; read the settled page before trusting the selection.
+        await page.waitForLoadState('domcontentloaded');
       });
-      // Native controls on the real site submit and navigate; the page is re-read before trusting it.
-      await page.waitForLoadState('domcontentloaded');
     } catch (error) {
       // A rejected postback that landed on a safety or limit page is a session block, not a bad control;
       // with no such evidence the original control or driver error is preserved unchanged.
@@ -1377,9 +1513,8 @@ export class BossBrowser {
     page: ManagedPage, profile: SyntheticBossProfile, target: SearchTarget, salaryUpperMinCnyMonthly: number, limit: number,
   ): Promise<SearchBatch> {
     this.assertNotPaused('navigation');
-    this.lastProgramActionAt = Date.now();
     try {
-      await page.goto(profile.listingUrl, { waitUntil: 'domcontentloaded', timeout: NAVIGATION_TIMEOUT_MS });
+      await this.runProgramNavigation(() => page.goto(profile.listingUrl, { waitUntil: 'domcontentloaded', timeout: NAVIGATION_TIMEOUT_MS }));
     } catch (error) {
       // A rejected search navigation is re-read on the page it reached: only real block evidence stops
       // the scan, otherwise the original driver or Timeout error stays a page failure.
@@ -1429,8 +1564,7 @@ export class BossBrowser {
     await this.requireActable(page, 'navigation');
     const url = worksSearchUrl(this.options.origin, target);
     this.assertNotPaused('navigation');
-    this.lastProgramActionAt = Date.now();
-    try { await page.goto(url, { waitUntil: 'domcontentloaded', timeout: NAVIGATION_TIMEOUT_MS }); }
+    try { await this.runProgramNavigation(() => page.goto(url, { waitUntil: 'domcontentloaded', timeout: NAVIGATION_TIMEOUT_MS })); }
     catch (error) { await this.pageFailure(page, error, 'navigation'); }
     await this.requireActable(page, 'navigation');
     const hasCards = await page.waitForSelector(this.options.profile.selectors.resultCard, { timeout: RESULT_WAIT_MS }).then(() => true).catch(() => false);
@@ -1547,9 +1681,8 @@ export class BossBrowser {
     const submit = await this.uniqueVisible(page, selectors.submit, `搜索控件「${profile.rendered.submitName}」`);
     await this.requireActable(page, 'pre_click');
     const actionEpoch = this.beginAction();
-    this.lastProgramActionAt = Date.now();
     try {
-      await submit.click({ timeout: ACTION_TIMEOUT_MS }).catch(async error => this.pageFailure(page, error, 'pre_click'));
+      await this.runProgramNavigation(() => submit.click({ timeout: ACTION_TIMEOUT_MS })).catch(async error => this.pageFailure(page, error, 'pre_click'));
     } finally {
       this.endAction();
     }
@@ -1736,8 +1869,7 @@ export class BossBrowser {
     const card = page.locator(cardSelectorFor(profile.surfaceSelectors.card, identity)).visible();
     const count = await card.count().catch(() => 0);
     if (count !== 1) throw new BrowserUnavailable('SITE_PROOF_UNVERIFIED', `页面上有 ${count} 个结果卡片容器指向岗位「${identity}」；程序不会按位置、标题或公司选择卡片。`);
-    this.lastProgramActionAt = Date.now();
-    await card.first().click({ timeout: ACTION_TIMEOUT_MS }).catch(async error => this.pageFailure(page, error, 'pre_click'));
+    await this.runProgramNavigation(() => card.first().click({ timeout: ACTION_TIMEOUT_MS })).catch(async error => this.pageFailure(page, error, 'pre_click'));
   }
 
   /** The own detail pane of the selected posting, read in one fixed DOM pass. A bounded wait lets the pane
@@ -1786,9 +1918,8 @@ export class BossBrowser {
     const url = new URL(card.url);
     if (url.origin !== new URL(this.options.origin).origin) throw new BrowserUnavailable('SESSION_PAGE_NOT_READY', 'Posting link leaves the configured origin');
     this.assertNotPaused('navigation');
-    this.lastProgramActionAt = Date.now();
     try {
-      await page.goto(url.toString(), { waitUntil: 'domcontentloaded', timeout: NAVIGATION_TIMEOUT_MS });
+      await this.runProgramNavigation(() => page.goto(url.toString(), { waitUntil: 'domcontentloaded', timeout: NAVIGATION_TIMEOUT_MS }));
       await this.requireActable(page, 'navigation');
       const selectors = this.options.profile.selectors.detail;
       await page.waitForSelector(selectors.jd, { timeout: RESULT_WAIT_MS });
@@ -1933,8 +2064,7 @@ export class BossBrowser {
       const destination=new URL(input.postingUrl);
       if(destination.origin!==new URL(this.options.origin).origin||postingIdFromUrl(destination.toString())!==input.sitePostingId)return{state:'failed',reason:'posting_identity_unverified',evidence:evidence('批准的岗位链接身份不一致，未点击。')};
       await this.requireActable(page,'navigation');
-      this.lastProgramActionAt=Date.now();
-      await page.goto(input.postingUrl,{waitUntil:'domcontentloaded',timeout:NAVIGATION_TIMEOUT_MS});
+      await this.runProgramNavigation(() => page.goto(input.postingUrl,{waitUntil:'domcontentloaded',timeout:NAVIGATION_TIMEOUT_MS}));
       await this.requireActable(page,'navigation');
       if(postingIdFromUrl(page.url())!==input.sitePostingId)throw new BrowserUnavailable('SITE_PROOF_UNVERIFIED','当前页不是批准的岗位。');
       await page.waitForSelector('.job-banner a, .job-banner button, .job-banner [role="button"]',{timeout:RESULT_WAIT_MS}).catch(()=>{});
@@ -1948,8 +2078,8 @@ export class BossBrowser {
       if(candidates.length!==1)return{state:'failed',reason:'contact_control_unverified',evidence:evidence('未观察到唯一可见的立即沟通按钮，未点击。')};
       const button=candidates[0];if(!button||await button.isDisabled())return{state:'failed',reason:'contact_disabled',evidence:evidence('立即沟通按钮不可用，未点击。')};
       if(!(await this.admitStep(page,guard,'pre_click')))return{state:'failed',reason:'authority_lost',evidence:evidence('点击前授权已撤回。')};
-      attempted=true;this.lastProgramActionAt=Date.now();
-      await button.click({timeout:ACTION_TIMEOUT_MS});
+      attempted=true;
+      await this.runProgramNavigation(() => button.click({timeout:ACTION_TIMEOUT_MS}));
       for(let attempt=0;attempt<12;attempt++){
         if(!this.ownedForPolling()||!(await guard.stillAllowed()))break;
         const blocked=await this.blockedState(page);
@@ -1963,7 +2093,12 @@ export class BossBrowser {
       return{state:'unknown',reason:'click_result_unconfirmed',evidence:evidence('已执行一次立即沟通点击，尚未观察到同岗位状态确认；不自动重试。')};
     }catch(error){
       const observed=await this.inspectSession();
-      const session=['login_required','verification_required','restricted'].includes(observed.state)?observed:undefined;
+      const latched=this.latchedPause;
+      const session: ObservedSession | undefined = ['login_required','verification_required','restricted'].includes(observed.state)
+        ? observed
+        : latched
+          ? this.latchedSessionObservation(latched)
+          : undefined;
       return{state:attempted?'unknown':'failed',reason:error instanceof BrowserUnavailable?error.code:'page_action_failed',session,evidence:evidence(attempted?'点击可能已生效，未确认结果，保持未知。':'页面或身份检查未通过，未点击立即沟通。')};
     }
   }
@@ -1975,15 +2110,14 @@ export class BossBrowser {
     try {
       if (!this.mutationsAllowed) return { outcome: 'failed', reason: 'live_mutation_unverified', evidence: [{ observedAt: observedAt(), url: redactUrl(page.url()), summary: '站点控件尚未通过人工观察验证，未发起沟通。' }] };
       this.assertNotPaused('navigation');
-      this.lastProgramActionAt = Date.now();
-      await page.goto(input.postingUrl, { waitUntil: 'domcontentloaded', timeout: NAVIGATION_TIMEOUT_MS });
+      await this.runProgramNavigation(() => page.goto(input.postingUrl, { waitUntil: 'domcontentloaded', timeout: NAVIGATION_TIMEOUT_MS }));
       const blocked = await this.blockedState(page);
       if (blocked) return { outcome: 'pause_session', reason: blocked.state, evidence: [{ observedAt: observedAt(), url: redactUrl(page.url()), summary: blocked.detail }], session: blocked };
       const contact = page.locator(this.options.profile.selectors.contact).first();
       if ((await contact.count()) === 0) return { outcome: 'failed', reason: 'contact_unavailable', evidence: [{ observedAt: observedAt(), url: redactUrl(page.url()), summary: '页面没有发起沟通入口，未发生外发。' }] };
       if (await contact.isDisabled().catch(() => false)) return { outcome: 'failed', reason: 'contact_disabled', evidence: [{ observedAt: observedAt(), url: redactUrl(page.url()), summary: '沟通入口不可用，未发生外发。' }] };
       if (!(await this.admitStep(page, guard, 'pre_click'))) return { outcome: 'failed', reason: 'authority_lost_before_dispatch', evidence: [{ observedAt: observedAt(), url: redactUrl(page.url()), summary: '持久执行授权已撤回，未点击发起沟通。' }], stopped: true };
-      await contact.click({ timeout: 10000 });
+      await this.runProgramNavigation(() => contact.click({ timeout: 10000 }));
       // Wait for the chat surface the site actually opened instead of assuming a fixed delay.
       const flow = await page.waitForFunction((args: { consent: string; input: string }) => {
         if (document.querySelector(args.consent)) return 'consent';
@@ -2014,7 +2148,7 @@ export class BossBrowser {
       if ((await send.count()) === 0) return { outcome: 'unknown', reason: 'greeting_send_unavailable', evidence: [{ observedAt: observedAt(), url: redactUrl(page.url()), summary: '会话已打开但找不到发送入口。' }] };
       // Filling can block on an input the site enables late; re-check the authority right before the click.
       if (!(await this.admitStep(page, guard, 'pre_click'))) return { outcome: 'failed', reason: 'authority_lost_after_fill', evidence: [{ observedAt: observedAt(), url: redactUrl(page.url()), summary: '持久执行授权已撤回，招呼语已填入输入框但未点击发送。' }], stopped: true };
-      await send.click({ timeout: 10000 });
+      await this.runProgramNavigation(() => send.click({ timeout: 10000 }));
       await page.waitForLoadState('domcontentloaded').catch(() => {});
       let confirmed = false;
       for (let attempt = 0; attempt < 12; attempt += 1) {
@@ -2043,14 +2177,13 @@ export class BossBrowser {
     try {
       if (!this.mutationsAllowed) return { outcome: 'failed', reason: 'live_mutation_unverified', evidence: [{ observedAt: observedAt(), url: redactUrl(page.url()), summary: '站点控件尚未通过人工观察验证，未上传附件。' }] };
       this.assertNotPaused('navigation');
-      this.lastProgramActionAt = Date.now();
-      await page.goto(input.postingUrl, { waitUntil: 'domcontentloaded', timeout: NAVIGATION_TIMEOUT_MS });
+      await this.runProgramNavigation(() => page.goto(input.postingUrl, { waitUntil: 'domcontentloaded', timeout: NAVIGATION_TIMEOUT_MS }));
       const blocked = await this.blockedState(page);
       if (blocked) return { outcome: 'pause_session', reason: blocked.state, evidence: [{ observedAt: observedAt(), url: redactUrl(page.url()), summary: blocked.detail }], session: blocked };
       // Only an already existing conversation may be opened here; the apply button is never clicked while sending.
       const link = page.locator(this.options.profile.selectors.conversationLink).filter({ hasNotText: '立即沟通' }).first();
       if ((await link.count()) === 0) return { outcome: 'failed', reason: 'conversation_unavailable', evidence: [{ observedAt: observedAt(), url: redactUrl(page.url()), summary: '没有可进入的既有会话入口，未发生附件外发。' }] };
-      await link.click({ timeout: 10000 }).catch(() => {});
+      await this.runProgramNavigation(() => link.click({ timeout: 10000 })).catch(() => {});
       const opened = await this.pollPage(async () => (await page.locator(this.options.profile.selectors.attachmentInput).first().count()) > 0);
       if (!opened) {
         const paused = await this.waitPause(page, observedAt, '等待附件入口期间页面显示登录、验证或频率限制，已停止后续动作且未选择附件文件。');
@@ -2073,7 +2206,7 @@ export class BossBrowser {
       if ((await submit.count()) > 0) {
         // The bytes may already be published by the file input, so a stop here is honestly unknown.
         if (!(await this.admitStep(page, guard, 'post_click'))) return { outcome: 'unknown', reason: 'authority_lost_before_submit', evidence: [{ observedAt: observedAt(), url: redactUrl(page.url()), summary: '持久执行授权已撤回，未点击提交附件；文件可能已上传，按未确认处理。' }], stopped: true };
-        await submit.click({ timeout: 10000 });
+        await this.runProgramNavigation(() => submit.click({ timeout: 10000 }));
       }
       await page.waitForLoadState('domcontentloaded').catch(() => {});
       let fresh: { sha: string; size: string | null } | null = null;
@@ -2108,15 +2241,14 @@ export class BossBrowser {
     this.assertOwned();
     try {
       this.assertNotPaused('navigation');
-      this.lastProgramActionAt = Date.now();
-      await page.goto(input.postingUrl, { waitUntil: 'domcontentloaded', timeout: NAVIGATION_TIMEOUT_MS });
+      await this.runProgramNavigation(() => page.goto(input.postingUrl, { waitUntil: 'domcontentloaded', timeout: NAVIGATION_TIMEOUT_MS }));
       const blocked = await this.blockedState(page);
       if (blocked) return { outcome: 'pause_session', reason: blocked.state, evidence: [{ observedAt: observedAt(), url: redactUrl(page.url()), summary: blocked.detail }], session: blocked };
       // Reconciliation is read-only: it may only follow a link the site exposes for an existing
       // conversation and never triggers the apply/contact action.
       const link = page.locator(this.options.profile.selectors.conversationLink).filter({ hasNotText: '立即沟通' }).first();
       if ((await link.count()) === 0) return { outcome: 'unknown', reason: 'pending_evidence', evidence: [{ observedAt: observedAt(), url: redactUrl(page.url()), summary: '没有既有会话入口，无法核对且不会发起新沟通。' }] };
-      await link.click({ timeout: 10000 }).catch(() => {});
+      await this.runProgramNavigation(() => link.click({ timeout: 10000 })).catch(() => {});
       const opened = await this.pollPage(async () => (await page.locator(this.options.profile.selectors.chatMessages).first().count()) > 0);
       if (!opened) {
         const paused = await this.waitPause(page, observedAt, '核对会话期间页面显示登录、验证或频率限制，保持未知且不会重发。');

@@ -5,7 +5,7 @@ import {
 } from '../packages/contracts/src/career';
 import {
   actionLabels, approvalBlockers, approvalItems, approvalWarnings, batchItemActions, batchOutcome, canApprovePosting, formatSalary, greetingProblem,
-  groupPostings, matchCoverage, preparationSummary, sessionGuidance, taskWarning, type CareerReasonCode,
+  groupPostings, matchCoverage, preparationSummary, sessionGuidance, taskPauseRequiresSessionReady, taskWarning, type CareerReasonCode,
 } from '../apps/web/src/career-view';
 import { personalizedPreparationSchema } from '../packages/contracts/src/preparation';
 
@@ -151,6 +151,15 @@ describe('career delivery actions', () => {
 });
 
 describe('career session guidance', () => {
+  it('requires a ready session only for login, verification and site restriction pauses', () => {
+    for (const reason of ['login_required', 'verification_required', 'site_restricted'] as const) {
+      expect(taskPauseRequiresSessionReady(reason)).toBe(true);
+    }
+    for (const reason of ['page_failures', 'browser_unavailable', 'native_filter_unverified', 'model_unavailable'] as const) {
+      expect(taskPauseRequiresSessionReady(reason)).toBe(false);
+    }
+  });
+
   it('says the truth about a headless engine that cannot host a login window', () => {
     const headless = sessionGuidance(session('login_required', 'none'));
     expect(headless.tone).toBe('blocked');
