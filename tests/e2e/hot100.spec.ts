@@ -5,9 +5,14 @@ import { test, expect, type Page } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 import { hot100MetadataSchema } from '../../packages/contracts/src/hot100';
 import { hot100Solutions } from '../../packages/interview/src/hot100-solutions';
+import { annotateHot100Code, hot100Explanations } from '../../packages/interview/src/hot100-explanations';
 import { bankListSchema, leetcodeBatchSchema } from '../../packages/contracts/src/bank';
 
-const hot100Questions = hot100MetadataSchema.parse(JSON.parse(await readFile(new URL('../../packages/interview/data/hot100.json', import.meta.url), 'utf8'))).questions.map(question => ({ ...question, referenceCode: hot100Solutions[question.id] }));
+const hot100Questions = hot100MetadataSchema.parse(JSON.parse(await readFile(new URL('../../packages/interview/data/hot100.json', import.meta.url), 'utf8'))).questions.map(question => {
+  const referenceCode = hot100Solutions[question.id];
+  const explanation = hot100Explanations[question.id];
+  return { ...question, referenceCode, annotatedCode: referenceCode && explanation ? annotateHot100Code(referenceCode, explanation) : undefined };
+});
 
 test.setTimeout(90000);
 test.use({ actionTimeout: 12000 });
@@ -129,7 +134,7 @@ test('all 100 questions enter typing with their own exact Python reference', asy
     await page.getByRole('button', { name: '本题代码跟打', exact: true }).click();
     await expect(page.getByRole('heading', { name: `02 / 本题参考解法 · ${question.id}. ${question.title}`, exact: true })).toBeVisible();
     const lines = await page.getByLabel('跟打参考文本', { exact: true }).locator('code').allTextContents();
-    expect(lines.map(line => line === '\u00a0' ? '' : line).join('\n')).toBe(question.referenceCode);
+    expect(lines.map(line => line === '\u00a0' ? '' : line).join('\n')).toBe(question.annotatedCode);
     await page.getByRole('button', { name: `← 返回 Hot 100 第 ${question.id} 题`, exact: true }).click();
   }
 });
@@ -146,12 +151,20 @@ test('question typing survives refresh and isolates shared routines, statements 
   await page.reload();
   await expectEditorValue(typing, 'class Solution:');
   await page.getByRole('button', { name: '复制核心代码', exact: true }).click();
-  const reference = hot100Questions.find(question => question.id === 1)?.referenceCode;
+  const reference = hot100Questions.find(question => question.id === 1)?.annotatedCode;
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(reference);
   if (!reference) throw new Error('Missing two sum reference');
   await typing.fill(reference);
   await page.getByRole('button', { name: '核对跟打', exact: true }).click();
   await expect(page.getByRole('alert').filter({ hasText: '跟打一致' })).toBeVisible();
+  const conciseReference = hot100Questions.find(question => question.id === 1)?.referenceCode;
+  if (!conciseReference) throw new Error('Missing two sum concise reference');
+  await page.getByText('精简版', { exact: true }).click();
+  const conciseLines = await page.getByLabel('跟打参考文本', { exact: true }).locator('code').allTextContents();
+  expect(conciseLines.map(line => line === '\u00a0' ? '' : line).join('\n')).toBe(conciseReference);
+  await expectEditorValue(typing, '');
+  await page.getByText('讲解注释版', { exact: true }).click();
+  await expectEditorValue(typing, reference);
   await page.getByRole('switch', { name: '显示参考', exact: true }).click();
   await expect(page.getByText('参考已隐藏。试着默写，完成后再核对。', { exact: true })).toBeVisible();
   await page.getByRole('switch', { name: '显示参考', exact: true }).click();

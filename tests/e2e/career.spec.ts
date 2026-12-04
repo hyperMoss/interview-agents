@@ -14,7 +14,7 @@ import { startProviderFixture } from '../provider-fixture';
 //   3. a dedicated session that already finished human login (the fixture starts logged in for this synthetic run)
 // No real BOSS request, login or submission happens in this file; every identity is synthetic.
 
-const headers = { Origin: 'http://localhost:5173' };
+const headers = (baseURL?: string) => ({ Origin: baseURL ?? 'http://localhost:5173' });
 const SITE = process.env.CAREER_E2E_SITE_ORIGIN;
 const resumeText = '固定测试经历：负责前端页面与接口联调，用自动化测试验证请求竞争与页面状态一致性。';
 const syntheticResume = Buffer.from(`${resumeText}\n仅用于本地软件验收的合成简历，不代表任何真实候选人。\n`, 'utf8');
@@ -70,11 +70,12 @@ test.describe('career resume library and landing guards', () => {
     await expect(page.getByRole('button', { name: new RegExp('合成简历 A') })).toHaveCount(0);
   });
 
-  test('the landing page blocks a manual start without a model connection and never invents a ready session', async ({ page }) => {
+  test('the landing page blocks a manual start without a model connection and never invents a ready session', async ({ page, baseURL }) => {
     await page.request.get('/api/v1/identity');
-    await page.request.delete('/api/v1/models/settings', { headers });
+    await page.request.delete('/api/v1/models/settings', { headers: headers(baseURL) });
     await uploadResume(page, '合成简历 B');
     await openCareer(page);
+    await page.getByRole('switch', { name: '启用 AI 匹配、招呼语与备题', exact: true }).click();
     await expect(page.getByText('需要先在模型设置里启用一个自带模型连接')).toBeVisible();
     await expect(page.getByRole('button', { name: '开始本机搜索', exact: true })).toBeDisabled();
     // Session state is whatever the worker actually observed; the page must not claim "已就绪" by itself.
@@ -92,13 +93,13 @@ test.describe('career search, approval, delivery and preparation', () => {
   test.use({ actionTimeout: 15000 });
   test.skip(!SITE, '需要 Worker 指向合成 BOSS 站点的本机栈（CAREER_E2E_SITE_ORIGIN）；真实站点不在本测试范围。');
 
-  test('reads postings through native filters, freezes the approved greetings and resume, then shows each phase honestly', async ({ page }) => {
+  test('reads postings through native filters, freezes the approved greetings and resume, then shows each phase honestly', async ({ page, baseURL }) => {
     const provider = await startProviderFixture();
     try {
       await page.request.get('/api/v1/identity');
       // The provider fixture accepts only its own credential pairs; using another model name would test
       // fixture authentication instead of the career flow.
-      const enabled = await page.request.post('/api/v1/models/settings', { headers, data: { baseUrl: provider.baseUrl, model: 'coach-alpha', apiKey: 'fixture-alpha-key', remember: false, timeoutMs: 10000 } });
+      const enabled = await page.request.post('/api/v1/models/settings', { headers: headers(baseURL), data: { baseUrl: provider.baseUrl, model: 'coach-alpha', apiKey: 'fixture-alpha-key', remember: false, timeoutMs: 10000 } });
       expect(enabled.ok()).toBe(true);
       const session = await page.request.get('/api/v1/career/boss/session');
       expect(session.ok()).toBe(true);
@@ -205,7 +206,7 @@ test.describe('career search, approval, delivery and preparation', () => {
       await page.setViewportSize({ width: 390, height: 844 });
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
     } finally {
-      await page.request.delete('/api/v1/models/settings', { headers });
+      await page.request.delete('/api/v1/models/settings', { headers: headers(baseURL) });
       await provider.close();
     }
   });

@@ -5,8 +5,12 @@ import { migrateSqlite } from '../../packages/database/src/migrate';
 import { CareerService } from '../../apps/api/src/career';
 import { CareerWorker } from '../../apps/worker/src/career-worker';
 import { apiConfig, workerConfig } from '../fixtures';
+import { chromium } from 'patchright';
 const [origin,directory,scenario]=process.argv.slice(2);
 if(!origin||!directory||new URL(origin).hostname!=='127.0.0.1')throw Error('LOCAL_FIXTURE_ONLY');
+// Keep real Chrome/DOM/Worker coverage without requiring a desktop display or accepting desktop clicks.
+const launch=chromium.launchPersistentContext.bind(chromium);
+chromium.launchPersistentContext=(profile,options)=>launch(profile,{...options,headless:true,viewport:{width:1280,height:900}});
 const database=`file:${join(directory,'app.sqlite')}`;
 await migrateSqlite(database,'app');
 const common={DATABASE_URL:database,CAREER_LOCAL_DATA_DIR:directory,BOSS_AUTOMATION:'contact' as const,BOSS_SITE_ORIGIN:origin,BOSS_BROWSER_ENGINE:'patchright' as const,REDIS_URL:''};

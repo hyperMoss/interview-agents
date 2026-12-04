@@ -1,8 +1,6 @@
 name: Verify
 
 on:
-  push:
-    branches: [main, 'codex/**']
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -71,8 +69,8 @@ jobs:
       - name: Run Chrome desktop and mobile acceptance
         env:
           PLAYWRIGHT_JSON_OUTPUT_FILE: .ci-output/browser-results.json
-        # Live third-party availability is not part of the local fixture regression.
-        run: pnpm exec playwright test --grep-invert 'public LeetCode URL imports' --reporter=line,json
+        # Run specs not covered by workflow-playwright.config.ts; live third-party availability is excluded.
+        run: pnpm exec playwright test tests/e2e/algorithm.spec.ts tests/e2e/career.spec.ts tests/e2e/extension.spec.ts tests/e2e/hot100.spec.ts tests/e2e/preparation-review.spec.ts --grep-invert 'public LeetCode URL imports' --reporter=line,json
 
       - name: Run isolated workflow acceptance
         env:
