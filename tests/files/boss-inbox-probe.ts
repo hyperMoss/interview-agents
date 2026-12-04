@@ -8,8 +8,12 @@ import {BossInboxService} from '../../apps/api/src/boss-inbox';
 import {CareerWorker} from '../../apps/worker/src/career-worker';
 import {BossBrowser,worksBossProfile} from '../../apps/worker/src/boss-browser';
 import {readWorkerConfig} from '../../packages/config/src/index';
+import {chromium} from 'patchright';
 const [origin,directory]=process.argv.slice(2);
 if(!origin||!directory||new URL(origin).hostname!=='127.0.0.1')throw Error('FIXTURE_ONLY');
+// Keep real Chrome/DOM/Worker coverage without requiring a desktop display or accepting desktop clicks.
+const launch=chromium.launchPersistentContext.bind(chromium);
+chromium.launchPersistentContext=(profile,options)=>launch(profile,{...options,headless:true,viewport:{width:1280,height:900}});
 const database=`file:${join(directory,'app.sqlite')}`;
 await migrateSqlite(database,'app');
 const service=new BossInboxService({DATABASE_URL:database,BOSS_AUTOMATION:'manual'});
