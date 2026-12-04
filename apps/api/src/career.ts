@@ -293,6 +293,12 @@ export class CareerService {
     if (task.revision !== input.expectedRevision) throw new ConflictException('任务已更新，请重新读取。');
     const session = await this.store.session(owner);
     if (session && session.state === 'clearing') throw new ConflictException('BOSS 会话正在清除。');
+    const requiresReadySession = task.pause_reason === 'login_required'
+      || task.pause_reason === 'verification_required'
+      || task.pause_reason === 'site_restricted';
+    if (requiresReadySession && (!session || session.state !== 'ready')) {
+      throw new ConflictException('会话尚未确认就绪，请先在本机浏览器确认页面正常后点击“我已完成，检查会话”。');
+    }
     if (task.phase === 'review') {
       const updated = await this.store.setTaskState(task.id, { status: 'active', pauseReason: null, pauseDetail: null, incrementRevision: true });
       return updated ? this.taskView(owner, updated) : this.getTask(owner, taskId);

@@ -30,7 +30,7 @@ import {
   actionLabels, approvalBlockers, approvalItems, approvalWarnings, attachmentStateLabels, batchItemActions, batchOutcome, batchStateLabels,
   canApprovePosting, conversationStateLabels, dispositionLabels, engineLabels, fieldLabels, formatSalary, gapBasisLabel, greetingProblem, groupPostings,
   matchCoverage, pauseLabels, phaseLabels, postingGroup, preparationStatusLabels, preparationSummary, purposeLabels, reasonLabels, sessionGuidance,
-  sessionStateLabels, shortHash, taskWarning, type BatchItemAction, type CareerDisposition,
+  sessionStateLabels, shortHash, taskPauseRequiresSessionReady, taskWarning, type BatchItemAction, type CareerDisposition,
 } from './career-view';
 import { openResumeOriginal, saveBlob } from './resume-library';
 import type { Route } from './navigation';
@@ -768,6 +768,12 @@ function TaskView({ taskId, navigate, openModelSettings, onStrictPractice }: {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [resumeOpen, setResumeOpen] = useState(false);
+  const pausedReason = task.data?.state.status === 'paused' ? task.data.state.reason : null;
+  useEffect(() => {
+    if (!pausedReason) return;
+    void cache.invalidateQueries({ queryKey: ['career-session'] });
+    if (taskPauseRequiresSessionReady(pausedReason)) setResumeOpen(true);
+  }, [taskId, pausedReason, cache]);
   const [retryAcknowledged, setRetryAcknowledged] = useState(false);
   const groups = groupPostings(postings.data ?? []);
   const initialGroup=useRef<string|null>(null);
@@ -792,8 +798,16 @@ function TaskView({ taskId, navigate, openModelSettings, onStrictPractice }: {
 
   const resumeTask = useMutation({
     mutationFn: () => api.resumeCareerTask(taskId, { requestId: requestId(), expectedRevision: task.data?.revision ?? 0 }),
-    onSuccess: result => { cache.setQueryData(['career-task', taskId], result); void cache.invalidateQueries({ queryKey: ['career-tasks'] }); setNotice('已请求恢复任务；如果会话仍未就绪，任务会再次暂停并说明原因。'); },
-    onError: (failure: Error) => setError(failure.message),
+    onSuccess: result => {
+      cache.setQueryData(['career-task', taskId], result);
+      void cache.invalidateQueries({ queryKey: ['career-tasks'] });
+      void cache.invalidateQueries({ queryKey: ['career-session'] });
+      setNotice('已请求恢复任务；如果会话仍未就绪，任务会再次暂停并说明原因。');
+    },
+    onError: (failure: Error) => {
+      void cache.invalidateQueries({ queryKey: ['career-session'] });
+      setError(failure.message);
+    },
   });
   const cancel = useMutation({
     mutationFn: () => api.cancelCareerTask(taskId, { requestId: requestId() }),
@@ -830,6 +844,8 @@ function TaskView({ taskId, navigate, openModelSettings, onStrictPractice }: {
     onApproved={batchId => navigate({ page: 'career', batchId })} />;
 
   const warning = taskWarning(current);
+  const pauseNeedsSession = current.state.status === 'paused' && taskPauseRequiresSessionReady(current.state.reason);
+  const resumeBlockedBySession = pauseNeedsSession && (session.data?.state !== 'ready' || session.isFetching || session.isError);
   return <section className="career" aria-labelledby="career-task-title">
     <div className="intro">
       <h1 id="career-task-title">任务 {current.id.slice(0, 8)}</h1>
@@ -844,8 +860,9 @@ function TaskView({ taskId, navigate, openModelSettings, onStrictPractice }: {
       <div className="form-heading"><h2>暂停处理</h2><span className="career-muted">{pauseLabels[current.state.reason]}</span></div>
       <p>{current.state.detail}</p>
       <p className="career-muted">修复本机会话或站点状态后，再手动恢复任务。恢复不会重发任何已确认的沟通或附件。</p>
+      {resumeBlockedBySession ? <p>请在本机浏览器确认页面正常后点击「我已完成，检查会话」。会话显示「已就绪」后即可恢复任务。</p> : null}
       <div className="panel-actions">
-        <Button isLoading={resumeTask.isPending} isDisabled={resumeTask.isPending} onClick={() => { setError(''); resumeTask.mutate(); }} label="恢复任务" />
+        <Button isLoading={resumeTask.isPending} isDisabled={resumeTask.isPending || resumeBlockedBySession} onClick={() => { setError(''); resumeTask.mutate(); }} label="恢复任务" />
         <Button onClick={() => setResumeOpen(value => !value)} label={resumeOpen ? '收起会话操作' : '打开登录/检查会话'} />
       </div>
       {resumeOpen ? <BossSessionCard /> : null}
@@ -988,8 +1005,11 @@ function BatchView({ batchId, navigate }: { batchId: string; navigate: (route: R
   const resume = useMutation({
     // The batch view exposes the frozen task revision; the API only uses it to scope the command.
     mutationFn: () => api.resumeCareerBatch(batchId, { requestId: requestId(), expectedRevision: batch.data?.taskRevision ?? 0 }),
-    onSuccess: () => { reload(); setNotice('已请求恢复批次。只会继续未完成的阶段，不会重发已确认的沟通。'); },
-    onError: (failure: Error) => setError(failure.message),
+    onSuccess: () => { reload(); void cache.invalidateQueries({ queryKey: ['career-session'] }); setNotice('已请求恢复批次。只会继续未完成的阶段，不会重发已确认的沟通。'); },
+    onError: (failure: Error) => {
+      void cache.invalidateQueries({ queryKey: ['career-session'] });
+      setError(failure.message);
+    },
   });
   const cancel = useMutation({
     mutationFn: () => api.cancelCareerBatch(batchId, { requestId: requestId() }),
@@ -1036,8 +1056,8 @@ function BatchView({ batchId, navigate }: { batchId: string; navigate: (route: R
       <p className="career-muted">沟通已确认 {outcome.conversations.confirmed} · 等待发起 {outcome.conversations.pending} · 未知 {outcome.conversations.unknown} · 已证明未发生 {outcome.conversations.failed}；附件已确认 {outcome.attachments.confirmed} · 等待同意 {outcome.attachments.awaiting} · 未知 {outcome.attachments.unknown} · 已证明未发生 {outcome.attachments.failed}。</p>
       <div className="panel-actions">
         <Button onClick={() => setSessionOpen(value => !value)} label={sessionOpen ? '收起会话操作' : '打开登录/检查会话'} />
-        <Button isLoading={resume.isPending} isDisabled={resume.isPending || data.state !== 'paused'} onClick={() => { setError(''); resume.mutate(); }} label="恢复批次" />
-        {data.state === 'paused' && session.data?.state !== 'ready' ? <span className="career-muted">恢复前需要会话状态为“已就绪”。</span> : null}
+        <Button isLoading={resume.isPending} isDisabled={resume.isPending || data.state !== 'paused' || session.data?.state !== 'ready' || session.isFetching || session.isError} onClick={() => { setError(''); resume.mutate(); }} label="恢复批次" />
+        {data.state === 'paused' && (session.data?.state !== 'ready' || session.isFetching || session.isError) ? <span className="career-muted">恢复前需要会话状态为“已就绪”。</span> : null}
         <ConfirmAction title="取消这个批次？" description="停止后续投递并撤销未开始的阶段；已发出的沟通或附件无法撤回，会保留实际观测结果。" okText="确认取消批次" cancelText="保留"
           onConfirm={() => { setError(''); return cancel.mutateAsync(); }}><Button variant="destructive" isDisabled={cancel.isPending || data.state === 'cancelled'} label="取消批次" /></ConfirmAction>
       </div>

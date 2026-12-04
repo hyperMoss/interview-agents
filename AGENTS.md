@@ -18,3 +18,16 @@
 - 以下任务优先委派给 Codex（模型优先选 `gpt-6.2-sol`）：复杂 Bug 根因定位与修复、核心逻辑编写/重构、单元测试编写与修复、合并前独立 Code Review。
 - 委派方式：始终使用 T3 Code 的 `delegate_task` 工具，且固定使用 `mode: "async"`；发起委派后立即结束当前轮次，等待子任务完成自动唤醒，不要同步轮询等待。
 - 兜底：若当前会话未暴露 `delegate_task` 工具，再改用终端 `codex exec` 执行，并明确告知我。
+
+## 7. Git 提交与 PR 约定（T3 Code）
+
+- 默认在当前 worktree 独立分支提交，禁止直接向 `main` 推送或使用 `--force` / `--no-verify`。
+- 口令约定：
+  - 「提交代码」：仅执行本地 `git commit`（不推送）。
+  - 「提交并提 PR」：本地 `git commit` 后使用 `pull_request_create` 推送分支、创建 PR 并关联当前线程。
+  - 「盯 PR / 等合入」：需要等待 CI 时调用 `watch_pull_request`，不轮询等待。
+- 提交前门禁：
+  1. 只精确 `git add` 本次任务改动的文件，严禁 `git add -A` / `git add .`；
+  2. 核对 `git diff --cached`，确保不含 `.env`、`.local/`、真实简历/凭据及无关工作区脏改动；
+  3. 确认最终代码已通过 `pnpm build`、`pnpm test` 与 `git diff --check`；核心逻辑改动提交前已完成独立 Code Review；
+  4. 使用 Conventional Commits（如 `fix(career): ...`），提交后汇报分支名、commit SHA、变更文件清单及未纳入提交的文件。

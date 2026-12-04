@@ -10,7 +10,7 @@ import { evaluatePosting } from '../../../packages/career/src/filters';
 import { validateMatchReceipt, type CareerGenerationSources } from '../../../packages/career/src/provenance';
 import { CAREER_DELIVERY_DELAY_MAX_MS, CAREER_DELIVERY_DELAY_MIN_MS, CAREER_MAX_POSTINGS, careerMatchReceiptSchema, careerPolicySchema, type CareerMatchReceipt, type ObservedPosting } from '../../../packages/contracts/src/career';
 import { personalizedPreparationSchema, type PersonalizedPreparationInput } from '../../../packages/contracts/src/preparation';
-import { BossBrowser, BrowserUnavailable, worksBossProfile, type EffectGuard, type ObservedSession } from './boss-browser';
+import { BossBrowser, BrowserUnavailable, worksBossProfile, type EffectGuard, type LatchedPause, type ObservedSession } from './boss-browser';
 import {BossConversationReadError} from './boss-inbox-reader';
 import { openDatabase } from '../../../packages/database/src/client';
 
@@ -85,6 +85,15 @@ function sessionState(observed: ObservedSession) {
   if (observed.state === 'restricted') return 'restricted' as const;
   if (observed.state === 'absent') return 'absent' as const;
   return 'unavailable' as const;
+}
+
+export function reconcileLatchedSession(observed: ObservedSession, latchedPause: LatchedPause | null | undefined): ObservedSession {
+  if (!latchedPause || observed.state !== 'ready') return observed;
+  const suffix = '当前页面看起来已恢复，但暂停锁尚未解除；请点击“我已完成，检查会话”显式确认后，再恢复任务。';
+  const detail = latchedPause.detail.includes('请点击“我已完成，检查会话”')
+    ? latchedPause.detail
+    : `${latchedPause.detail} ${suffix}`;
+  return { ...observed, state: latchedPause.sessionState, accountMarker: null, detail: detail.slice(0, 300) };
 }
 
 export class CareerWorker {
@@ -256,7 +265,7 @@ export class CareerWorker {
   /** Pauses the whole task/batch when the owned browser is not logged in or the site blocks automation. */
   private async requireReadySession(owner: string, taskId: string | null, batchId: string | null) {
     const browser = await this.browserFor(owner);
-    const observed = await browser.inspectSession();
+    const observed = reconcileLatchedSession(await browser.inspectSession(), browser.latchedPause);
     await this.persistSession(owner, taskId, observed);
     const pause = sessionPauseReason(observed.state, observed.detail);
     if (!pause) return null;
@@ -362,7 +371,7 @@ export class CareerWorker {
       }
       // The search read proved which page this session now holds, so a stale unreadable state is replaced
       // by the session the work just used.
-      await this.persistSession(task.owner, task.id, await browser.inspectSession());
+      await this.persistSession(task.owner, task.id, reconcileLatchedSession(await browser.inspectSession(), browser.latchedPause));
     } catch (error) {
       await this.recordPageFailureAndPause(work, task, error);
       return;
@@ -562,7 +571,8 @@ export class CareerWorker {
       if(error instanceof BrowserUnavailable)await this.pauseForBrowser(work,error);
       return;
     }
-    if(result.session)await this.persistSession(work.owner,contact.task_id,result.session);
+    const normalizedSession = result.session ? reconcileLatchedSession(result.session, browser.latchedPause) : null;
+    if(normalizedSession)await this.persistSession(work.owner,contact.task_id,normalizedSession);
     await this.store.settleContact(work,contact,result);
     if(result.state==='failed')await this.store.finishWork(work.id,work.lease_generation,'failed',result.reason);
     else if(result.state==='unknown')await this.store.finishWork(work.id,work.lease_generation,'completed',result.reason);
@@ -644,9 +654,15 @@ export class CareerWorker {
     // A stale actor must never commit a receipt: the dispatch stays unknown for the next owner.
     if (!(await this.admit(work, browser))) return false;
     if (observation.outcome === 'pause_session') {
-      if (observation.session) await this.persistSession(work.owner, task.id, observation.session);
+      const normalized = observation.session ? reconcileLatchedSession(observation.session, browser.latchedPause) : null;
+      if (normalized) await this.persistSession(work.owner, task.id, normalized);
       await this.store.recordEffect({ owner: work.owner, batchId, itemId: item.id, phase: 'conversation', attempt: begun.attempt, outcome: 'unknown', reason: observation.reason ?? 'pause_session', evidence: observation.evidence, expectedRevision: item.revision + 1 });
-      await this.store.setBatchState(batchId, 'paused', observation.session ? sessionPauseReason(observation.session.state, observation.session.detail)?.reason ?? 'login_required' : 'login_required');
+      const pauseReason = normalized
+        ? sessionPauseReason(normalized.state, normalized.detail)?.reason
+        : browser.latchedPause
+          ? sessionPauseReason(browser.latchedPause.sessionState, browser.latchedPause.detail)?.reason
+          : undefined;
+      await this.store.setBatchState(batchId, 'paused', pauseReason ?? 'login_required');
       return true;
     }
     const recorded = observation.outcome === 'awaiting_consent' ? ('unknown' as const) : observation.outcome;
@@ -692,9 +708,15 @@ export class CareerWorker {
     }
     if (!(await this.admit(work, browser))) return;
     if (observation.outcome === 'pause_session') {
-      if (observation.session) await this.persistSession(work.owner, task.id, observation.session);
+      const normalized = observation.session ? reconcileLatchedSession(observation.session, browser.latchedPause) : null;
+      if (normalized) await this.persistSession(work.owner, task.id, normalized);
       await this.store.recordEffect({ owner: work.owner, batchId, itemId: item.id, phase: 'attachment', attempt: begun.attempt, outcome: 'unknown', reason: observation.reason ?? 'pause_session', evidence: observation.evidence, expectedRevision: item.revision + 1 });
-      await this.store.setBatchState(batchId, 'paused', observation.session ? sessionPauseReason(observation.session.state, observation.session.detail)?.reason ?? 'login_required' : 'login_required');
+      const pauseReason = normalized
+        ? sessionPauseReason(normalized.state, normalized.detail)?.reason
+        : browser.latchedPause
+          ? sessionPauseReason(browser.latchedPause.sessionState, browser.latchedPause.detail)?.reason
+          : undefined;
+      await this.store.setBatchState(batchId, 'paused', pauseReason ?? 'login_required');
       return;
     }
     const recorded = observation.outcome;
@@ -800,7 +822,7 @@ export class CareerWorker {
       if(!prior||prior.profile_generation!==work.payload.sessionGeneration)throw new Error('会话代际已变化，请重新检查并发起同步。');
       const browser=await this.browserFor(work.owner);
       if(!(await this.admit(work,browser)))throw new Error('请先在 BOSS 求职中打开并检查专用会话。');
-      const current=await browser.inspectSession();
+      const current=reconcileLatchedSession(await browser.inspectSession(), browser.latchedPause);
       if(current.state!=='ready')throw new Error('请先人工完成登录/验证并检查会话，再同步消息。');
       const session=await this.persistSession(work.owner,null,current);
       if(session.profile_generation!==work.payload.sessionGeneration)throw new Error('浏览器会话已切换，未同步。');
@@ -835,9 +857,14 @@ export class CareerWorker {
       await this.store.bumpSessionGeneration(work.owner);
       return;
     }
-    // The owner's explicit check is the only read that may lift a latched pause; automated readiness
-    // checks elsewhere use the read-only `inspectSession`.
-    const observed = action === 'open' ? await browser.openSession() : await browser.checkSession();
+    // Only the owner's standalone explicit check may lift a latched pause; auxiliary inspect/capture
+    // actions and automated readiness checks use read-only `inspectSession` and keep any latch intact.
+    const explicitSessionCheck = action === 'check' && !inspectCompanyPostingId && !inspectResumeName && !captureControls;
+    const observed = action === 'open'
+      ? reconcileLatchedSession(await browser.openSession(), browser.latchedPause)
+      : explicitSessionCheck
+        ? await browser.checkSession()
+        : reconcileLatchedSession(await browser.inspectSession(), browser.latchedPause);
     // A check that never launched the browser owns no profile lease to assert.
     if (browser.ownsProfile) browser.assertOwned();
     await this.persistSession(work.owner, work.task_id, observed);
@@ -856,12 +883,12 @@ export class CareerWorker {
       const application=await this.store.applicationState(work.owner,posting.posting_id);
       const decision=evaluatePosting({policy:task.policy,posting:refreshed,duplicate:application?'already_contacted':null});
       await this.store.replacePreviewObservation(work.owner,{workId:work.id,leaseGeneration:work.lease_generation,taskId:task.id,postingId:posting.id,expectedRevision:posting.revision,observed:refreshed,decision});
-      await this.persistSession(work.owner,task.id,await browser.inspectSession());
+      await this.persistSession(work.owner,task.id,reconcileLatchedSession(await browser.inspectSession(), browser.latchedPause));
     }
     if(inspectResumeName){
       if(observed.state!=='ready')throw new BrowserUnavailable('SESSION_PAGE_NOT_READY','登录未就绪，未打开简历页。');
       const evidence=await browser.observeSiteResume(inspectResumeName);
-      await this.persistSession(work.owner,work.task_id,await browser.inspectSession());
+      await this.persistSession(work.owner,work.task_id,reconcileLatchedSession(await browser.inspectSession(), browser.latchedPause));
       const directory=join(careerDataDir(this.config),'observations',digest(work.owner).slice(0,32));
       await mkdir(directory,{recursive:true,mode:0o700});await writeFile(join(directory,'resume-controls.json'),JSON.stringify(evidence,null,2),{mode:0o600});
     }
