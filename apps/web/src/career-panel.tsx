@@ -1,5 +1,5 @@
 import { continueApprovedContacts } from './contact-continuation';
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Badge, type BadgeVariant } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
@@ -26,6 +26,11 @@ import { CAREER_SEARCH_PREFERENCES_KEY, careerSearchPreferencesSchema, type Care
 import type { z } from 'zod';
 import type { roleFamilySchema } from '../../../packages/contracts/src/bank';
 import { api, ApiError, type CareerPreparationView } from './api';
+import {
+  averageRadarScore, buildCareerMatchRadar, defaultCareerPostingFilter, filterAndSortPostings, isFilterActive, isListNarrowingFilter,
+  type CareerMatchRadarData, type MatchFilterMode, type PostingSortMode, type RadarSourceKind,
+} from './career-match-radar';
+import { CareerMatchRadarChart } from './career-match-radar-chart';
 import {
   actionLabels, approvalBlockers, approvalItems, approvalWarnings, attachmentStateLabels, batchItemActions, batchOutcome, batchStateLabels,
   canApprovePosting, conversationStateLabels, dispositionLabels, engineLabels, fieldLabels, formatSalary, gapBasisLabel, greetingProblem, groupPostings,
@@ -369,8 +374,8 @@ function CareerLanding({ navigate, openModelSettings, openResumeLibrary }: {
   </section>;
 }
 
-function PostingRow({ posting, selected, onToggle, onOpen }: {
-  posting: CareerTaskPostingView; selected: boolean; onToggle: (checked: boolean) => void; onOpen: () => void;
+function PostingRow({ posting, matchScore, radarSource, selected, onToggle, onOpen }: {
+  posting: CareerTaskPostingView; matchScore: number | null; radarSource: RadarSourceKind; selected: boolean; onToggle: (checked: boolean) => void; onOpen: () => void;
 }) {
   const group = postingGroup(posting);
   const selectable = canApprovePosting(posting);
@@ -385,6 +390,7 @@ function PostingRow({ posting, selected, onToggle, onOpen }: {
       {group === 'eligible' && !selectable ? <small>缺少稳定岗位编号，不参与批量投递</small> : null}
       {posting.ownerReview ? <small>你的复核：{posting.ownerReview.decision === 'confirmed_direct' ? '已确认直招' : posting.ownerReview.decision === 'excluded' ? '已排除' : '待定'}</small> : null}
       {posting.preparation ? <small>{preparationStatusLabels[posting.preparation.status]}</small> : null}
+      {matchScore !== null ? <small className="career-posting-match">{radarSource === 'ai_match' ? `模型参考 ${matchScore}%` : `词项参考 ${matchScore}%`}</small> : null}
     </button>
     <Badge variant={group === 'contacted' ? 'purple' : dispositionColors[posting.decision.disposition]} label={group === 'contacted' ? '已联系过' : dispositionLabels[posting.decision.disposition]} />
   </li>;
@@ -414,28 +420,27 @@ function Evidence({ posting }: { posting: CareerTaskPostingView }) {
   </div>;
 }
 
-function MatchEvidence({ posting }: { posting: CareerTaskPostingView }) {
+function MatchEvidence({ posting, radar }: { posting: CareerTaskPostingView; radar: CareerMatchRadarData }) {
   const match = posting.match;
   const coverage = matchCoverage(posting);
-  if (!match || !coverage) return <div className="career-evidence">
-    <h3>匹配依据</h3>
-    <p className="career-muted">该岗位没有模型匹配结果：硬条件判定仍然有效，但没有可展示的匹配证据。这不会让你自动跳过它，也不会自动投递。</p>
-  </div>;
   return <div className="career-evidence">
-    <h3>匹配依据（不是通过分数线）</h3>
-    <p className="career-muted">必备项覆盖 {coverage.requiredSupport}，必备缺口 {coverage.requiredGaps} 项，加分项覆盖 {coverage.preferredSupport}，AI 应用：{match.aiApplication.value === 'yes' ? '有证据' : match.aiApplication.value === 'no' ? '未体现' : '未知'}。</p>
-    {match.assessments.map((assessment, index) => <article key={`${assessment.competency}-${index}`} className="career-assessment">
-      <h4>{assessment.competency} <Badge label={assessment.priority === 'required' ? '必备' : '加分'} /><Badge variant={assessment.kind === 'supported' ? 'success' : assessment.kind === 'gap' ? 'warning' : 'neutral'} label={assessment.kind === 'supported' ? '有简历证据' : assessment.kind === 'gap' ? '缺口' : '不确定'} /></h4>
-      <p>{assessment.kind === 'supported' ? assessment.rationale : assessment.explanation}</p>
-      <ul>
-        {assessment.jdSources.map(source => <li key={`jd-${source.start}`}><Badge label="JD" /><q>{source.quote}</q></li>)}
-        {assessment.kind === 'supported' ? assessment.resumeSources.map(source => <li key={`resume-${source.start}`}><Badge variant="blue" label="简历" /><q>{source.quote}</q></li>) : null}
-      </ul>
-    </article>)}
-    {match.strengths.length ? <p><strong>优势：</strong>{match.strengths.join('；')}</p> : null}
-    {match.gaps.length ? <p><strong>缺口：</strong>{match.gaps.join('；')}</p> : null}
-    {match.uncertainties.length ? <p><strong>不确定：</strong>{match.uncertainties.join('；')}</p> : null}
-    <p className="career-muted">引用只证明来源，不代表整段文字都成立。发送前请自己核对。{match.modelAttribution.model ? ` 生成模型：${match.modelAttribution.model}。` : ''}</p>
+    <h3>匹配依据</h3>
+    <CareerMatchRadarChart data={radar} postingTitle={posting.observed.title} />
+    {match && coverage ? <>
+      <p className="career-muted">必备项覆盖 {coverage.requiredSupport}，必备缺口 {coverage.requiredGaps} 项，加分项覆盖 {coverage.preferredSupport}，AI 应用：{match.aiApplication.value === 'yes' ? '有证据' : match.aiApplication.value === 'no' ? '未体现' : '未知'}。</p>
+      {match.assessments.map((assessment, index) => <article key={`${assessment.competency}-${index}`} className="career-assessment">
+        <h4>{assessment.competency} <Badge label={assessment.priority === 'required' ? '必备' : '加分'} /><Badge variant={assessment.kind === 'supported' ? 'success' : assessment.kind === 'gap' ? 'warning' : 'neutral'} label={assessment.kind === 'supported' ? '有简历证据' : assessment.kind === 'gap' ? '缺口' : '不确定'} /></h4>
+        <p>{assessment.kind === 'supported' ? assessment.rationale : assessment.explanation}</p>
+        <ul>
+          {assessment.jdSources.map(source => <li key={`jd-${source.start}`}><Badge label="JD" /><q>{source.quote}</q></li>)}
+          {assessment.kind === 'supported' ? assessment.resumeSources.map(source => <li key={`resume-${source.start}`}><Badge variant="blue" label="简历" /><q>{source.quote}</q></li>) : null}
+        </ul>
+      </article>)}
+      {match.strengths.length ? <p><strong>优势：</strong>{match.strengths.join('；')}</p> : null}
+      {match.gaps.length ? <p><strong>缺口：</strong>{match.gaps.join('；')}</p> : null}
+      {match.uncertainties.length ? <p><strong>不确定：</strong>{match.uncertainties.join('；')}</p> : null}
+      <p className="career-muted">引用只证明来源，不代表整段文字都成立。发送前请自己核对。{match.modelAttribution.model ? ` 生成模型：${match.modelAttribution.model}。` : ''}</p>
+    </> : null}
   </div>;
 }
 
@@ -528,8 +533,8 @@ function parseOwnerReviewDecision(value: unknown): NonNullable<CareerTaskPosting
   return careerPostingPatchSchema.shape.ownerReview.unwrap().shape.decision.parse(value);
 }
 
-function PostingDetail({ task, posting, onUpdated, onReload, onOpenPreparation, onError, onNotice, busy }: {
-  task: CareerTaskView; posting: CareerTaskPostingView; onUpdated: (posting: CareerTaskPostingView) => void;
+function PostingDetail({ task, posting, radar, hidden, onUpdated, onReload, onOpenPreparation, onError, onNotice, busy }: {
+  task: CareerTaskView; posting: CareerTaskPostingView; radar: CareerMatchRadarData; hidden: boolean; onUpdated: (posting: CareerTaskPostingView) => void;
   onReload: () => void; onOpenPreparation: (preparationId: string) => void;
   onError: (message: string) => void; onNotice: (message: string) => void; busy: boolean;
 }) {
@@ -548,7 +553,7 @@ function PostingDetail({ task, posting, onUpdated, onReload, onOpenPreparation, 
     onError:(error:Error)=>onError(error.message),
   });
   const group = postingGroup(posting);
-  return <article className="career-posting-detail" aria-label={`岗位 ${posting.observed.title} 详情`}>
+  return <article className="career-posting-detail" hidden={hidden} aria-label={`岗位 ${posting.observed.title} 详情`}>
     <header>
       <h2>{posting.observed.title}</h2>
       <p>{posting.observed.company} · {posting.observed.location || '地点未识别'} · {posting.observed.salaryRaw}</p>
@@ -563,7 +568,7 @@ function PostingDetail({ task, posting, onUpdated, onReload, onOpenPreparation, 
     <details open><summary>招聘主体与公司原文</summary><pre className="career-jd">{posting.observed.companyProfileText || '（未读到公司说明，不能据此确认直招）'}</pre></details>
     {task.mode==='preview'?<div className="panel-actions"><Button isLoading={reinspect.isPending} isDisabled={reinspect.isPending||busy} onClick={()=>reinspect.mutate()} label="重新核对公司信息" /><Button onClick={onReload} label="重新读取核对结果" /></div>:null}
     <Evidence posting={posting} />
-    <MatchEvidence posting={posting} />
+    <MatchEvidence posting={posting} radar={radar} />
     {group === 'needs_review' ? <OwnerReview task={task} posting={posting} onUpdated={onUpdated} onError={onError} onNotice={onNotice} /> : null}
     {task.mode !== 'preview' && (posting.decision.disposition === 'eligible' || posting.greeting) ? <GreetingEditor task={task} posting={posting} onUpdated={onUpdated} onReload={onReload} onError={onError} onNotice={onNotice} /> : null}
     <div className="career-evidence">
@@ -750,6 +755,23 @@ function SiteContactPanel({task,selected,session}:{task:CareerTaskView;selected:
   </div>;
 }
 
+const matchFilterOptions = [
+  { value: 'all', label: '全部匹配状态' },
+  { value: 'only_ai_match', label: '仅看模型评估' },
+  { value: 'no_required_gap', label: '模型：必备无缺口' },
+  { value: 'lexical_high_overlap', label: '本机对照：JD 词项命中 ≥60%' },
+  { value: 'has_ai_evidence', label: '有 AI 方向证据' },
+  { value: 'high_match', label: '综合参考 ≥70%' },
+  { value: 'only_matched', label: '已有匹配或简历对照' },
+] satisfies { value: MatchFilterMode; label: string }[];
+const postingSortOptions = [
+  { value: 'default', label: '默认顺序' },
+  { value: 'radar_desc', label: '雷达参考从高到低' },
+  { value: 'salary_desc', label: '月薪上限从高到低' },
+] satisfies { value: PostingSortMode; label: string }[];
+const radarMinimumOptions = [{ value: '0', label: '不限' }, ...[40, 60, 80].map(value => ({ value: String(value), label: `≥${value}%` }))];
+const noCompareResume = 'no-resume';
+
 function TaskView({ taskId, navigate, openModelSettings, onStrictPractice }: {
   taskId: string; navigate: (route: Route) => void; openModelSettings: () => void; onStrictPractice: (preparationId: string) => void;
 }) {
@@ -761,6 +783,18 @@ function TaskView({ taskId, navigate, openModelSettings, onStrictPractice }: {
     refetchInterval: scanning ? 2000 : task.data?.state.status==='active' ? 5000 : false,
   });
   const session = useSession();
+  const versions = useQuery({ queryKey: ['resume-versions'], queryFn: api.resumeVersions });
+  const [resumeChoice, setResumeChoice] = useState<string>(noCompareResume);
+  const boundResumeId = task.data?.resumeVersionId;
+  const listedResumes = versions.data ?? [];
+  const compareResumeId = resumeChoice !== noCompareResume
+    && (resumeChoice === boundResumeId || listedResumes.some(version => version.id === resumeChoice))
+    ? resumeChoice : null;
+  const compareResume = useQuery({
+    queryKey: ['resume-version', compareResumeId], queryFn: () => api.resumeVersion(compareResumeId!), enabled: !!compareResumeId,
+  });
+  const [filter, setFilter] = useState(defaultCareerPostingFilter);
+  const hasActiveFilter = isFilterActive(filter);
   const [selected, setSelected] = useState<string[]>(() => keptSelection.get(taskId) ?? []);
   const [openPostingId, setOpenPostingId] = useState<string | null>(null);
   const [tab, setTab] = useState<'eligible' | 'needs_review' | 'excluded' | 'contacted'>('eligible');
@@ -776,6 +810,14 @@ function TaskView({ taskId, navigate, openModelSettings, onStrictPractice }: {
   }, [taskId, pausedReason, cache]);
   const [retryAcknowledged, setRetryAcknowledged] = useState(false);
   const groups = groupPostings(postings.data ?? []);
+  const comparison = compareResume.isError ? undefined : compareResume.data;
+  const customRoleKeywords = task.data?.policy.customRoleKeywords;
+  const radarByPosting = useMemo(() => {
+    return new Map((postings.data ?? []).map(posting => [posting, buildCareerMatchRadar(posting, {
+      resumeText: comparison?.text, resumeLabel: comparison?.label, customRoleKeywords,
+    })]));
+  }, [postings.data, comparison, customRoleKeywords]);
+  const visiblePostings = filterAndSortPostings(groups[tab], filter, posting => radarByPosting.get(posting)!);
   const initialGroup=useRef<string|null>(null);
   useEffect(()=>{
     if(initialGroup.current===taskId||!postings.data?.length)return;
@@ -784,6 +826,26 @@ function TaskView({ taskId, navigate, openModelSettings, onStrictPractice }: {
     setTab(first);setOpenPostingId(currentGroups[first][0]?.id??null);initialGroup.current=taskId;
   },[taskId,postings.data]);
   const selectableEligible = groups.eligible.filter(canApprovePosting);
+  const narrowingActive = isListNarrowingFilter(filter);
+  const filteredEligible = narrowingActive
+    ? filterAndSortPostings(groups.eligible, filter, posting => radarByPosting.get(posting)!)
+    : groups.eligible;
+  const visibleSelectableEligible = filteredEligible.filter(canApprovePosting);
+  const visibleSelectableIds = new Set(visibleSelectableEligible.map(posting => posting.id));
+  const hiddenSelectedCount = selected.filter(id => !visibleSelectableIds.has(id)).length;
+  const selectAllTargetIds = narrowingActive
+    ? [...selected, ...visibleSelectableEligible.map(posting => posting.id).filter(id => !selected.includes(id))].slice(0, CAREER_MAX_BATCH_ITEMS)
+    : selectableEligible.slice(0, CAREER_MAX_BATCH_ITEMS).map(posting => posting.id);
+  const selectAllDisabled = narrowingActive
+    ? visibleSelectableEligible.length === 0
+      || selected.length >= CAREER_MAX_BATCH_ITEMS
+      || visibleSelectableEligible.every(posting => selected.includes(posting.id))
+    : !selectableEligible.length;
+  const selectAllLabel = narrowingActive
+    ? `全选当前筛选可见岗位（${visibleSelectableEligible.length} 个）`
+    : selectableEligible.length <= CAREER_MAX_BATCH_ITEMS
+      ? `全选可投递岗位（${selectableEligible.length} 个）`
+      : `选中前 ${CAREER_MAX_BATCH_ITEMS} 个可投递岗位`;
   const eligibleIds = selectableEligible.map(posting => posting.id);
   const eligibleSignature = eligibleIds.join(',');
   useEffect(() => {
@@ -835,7 +897,8 @@ function TaskView({ taskId, navigate, openModelSettings, onStrictPractice }: {
   }
   const current = task.data;
   const selectedPostings = (postings.data ?? []).filter(posting => selected.includes(posting.id));
-  const openPosting = (postings.data ?? []).find(posting => posting.id === openPostingId) ?? null;
+  const openPosting = groups[tab].find(posting => posting.id === openPostingId);
+  const openPostingVisible = visiblePostings.some(posting => posting.id === openPostingId);
 
   if (task.isPending) return <section className="career"><div role="status" className="loading"><Spinner size="sm" /> 正在读取求职任务…</div></section>;
   if (task.isError) return <section className="career"><Banner role="alert" status="error" title={`任务读取失败：${task.error.message}`} endContent={<Button onClick={() => void task.refetch()} label="重新读取" />} /></section>;
@@ -894,12 +957,40 @@ function TaskView({ taskId, navigate, openModelSettings, onStrictPractice }: {
         <div className="career-selection">
           <span>已选 {selected.length}/{selectableEligible.length} 个可投递岗位</span>
           <div className="panel-actions">
-            <Button onClick={() => { setSelected(selectableEligible.slice(0, CAREER_MAX_BATCH_ITEMS).map(posting => posting.id)); keptSelection.set(taskId, selectableEligible.slice(0, CAREER_MAX_BATCH_ITEMS).map(posting => posting.id)); }} isDisabled={!selectableEligible.length} label={selectableEligible.length <= CAREER_MAX_BATCH_ITEMS ? `全选可投递岗位（${selectableEligible.length} 个）` : `选中前 ${CAREER_MAX_BATCH_ITEMS} 个可投递岗位`} />
+            <Button onClick={() => { setSelected(selectAllTargetIds); keptSelection.set(taskId, selectAllTargetIds); }} isDisabled={selectAllDisabled} label={selectAllLabel} />
             <Button onClick={() => { setSelected([]); keptSelection.set(taskId, []); }} isDisabled={!selected.length} label="清空选择" />
             <Button variant="primary" isDisabled={!selected.length || current.mode === 'preview'} onClick={() => { setError(''); setNotice(''); setApproving(true); }} label="可选：自定义文案与本地附件审批" />
           </div>
+          {hiddenSelectedCount > 0 ? <p className="career-muted" role="status">其中 {hiddenSelectedCount} 个已选岗位当前被筛选隐藏（仍包含在待审批清单中；可重置筛选核对或清空选择）。</p> : null}
           {groups.eligible.length > selectableEligible.length ? <p className="career-muted">其中 {groups.eligible.length - selectableEligible.length} 个岗位缺少稳定岗位编号，已从批量投递勾选排除。</p> : null}
           <p className="career-muted">勾选只保存在当前页面会话内；刷新后需要重新勾选，已保存的招呼语草稿不受影响。</p>
+        </div>
+        <div className="career-filter-bar" role="group" aria-label="岗位本地筛选">
+          <TextInput width="100%" label="筛选岗位" placeholder="岗位、公司、地点或技能" value={filter.query} onChange={query => setFilter(current => ({ ...current, query }))} />
+          <Selector width="100%" label="匹配筛选" value={filter.matchMode} options={matchFilterOptions} onChange={value => {
+            const option = matchFilterOptions.find(item => item.value === value);
+            if (option) setFilter(current => ({ ...current, matchMode: option.value }));
+          }} />
+          <Selector width="100%" label="排序方式" value={filter.sortMode} options={postingSortOptions} onChange={value => {
+            const option = postingSortOptions.find(item => item.value === value);
+            if (option) setFilter(current => ({ ...current, sortMode: option.value }));
+          }} />
+          <Selector width="100%" label="雷达参考下限" value={String(filter.minRadarScore)} options={radarMinimumOptions}
+            onChange={value => setFilter(current => ({ ...current, minRadarScore: Number(value) }))} />
+          <Selector width="100%" label="本机对照简历（零模型）" value={compareResumeId ?? noCompareResume} onChange={setResumeChoice}
+            options={[
+              { value: noCompareResume, label: '不对照简历' },
+              ...listedResumes.map(version => ({ value: version.id, label: version.id === boundResumeId ? `${version.label}（本任务绑定）` : version.label })),
+              // The library list is capped; the task's frozen version can still be read by ID.
+              ...(boundResumeId && !listedResumes.some(version => version.id === boundResumeId)
+                ? [{ value: boundResumeId, label: comparison?.id === boundResumeId ? `${comparison.label}（本任务绑定）` : '本任务绑定简历' }] : []),
+            ]} />
+          {hasActiveFilter ? <div className="career-filter-status">
+            <span className="career-muted" role="status">当前分组筛选显示 {visiblePostings.length} / {groups[tab].length} 条</span>
+            <Button size="sm" onClick={() => setFilter(defaultCareerPostingFilter())} label="重置筛选" />
+          </div> : null}
+          {compareResumeId && compareResume.isPending ? <p className="career-muted" role="status">正在读取对照简历…</p> : null}
+          {compareResume.isError || versions.isError ? <p className="career-muted" role="alert">{compareResume.isError ? '无法读取所选对照简历' : '无法读取本机简历列表'}</p> : null}
         </div>
         <TabList value={tab} onChange={value => { const next = value === 'needs_review' || value === 'excluded' || value === 'contacted' ? value : 'eligible'; setTab(next); setOpenPostingId(null); }} aria-label="岗位分组">
           {(['eligible', 'needs_review', 'excluded', 'contacted'] as const).map(key => <Tab key={key} value={key} label={`${tabLabels[key]} ${groups[key].length}`} panelId="career-posting-panel" />)}
@@ -907,8 +998,10 @@ function TaskView({ taskId, navigate, openModelSettings, onStrictPractice }: {
         <div id="career-posting-panel" role="tabpanel">
         {groups[tab].length
           ? <div className="career-review">
-            <ul className="career-posting-list" aria-label={`${tabLabels[tab]}岗位`}>
-              {groups[tab].map(posting => <PostingRow key={posting.id} posting={posting} selected={selected.includes(posting.id)}
+            {visiblePostings.length ? <ul className="career-posting-list" aria-label={`${tabLabels[tab]}岗位`}>
+              {visiblePostings.map(posting => {
+                const radar = radarByPosting.get(posting)!;
+                return <PostingRow key={posting.id} posting={posting} matchScore={averageRadarScore(radar)} radarSource={radar.source} selected={selected.includes(posting.id)}
                 onToggle={checked => {
                   if (checked && selected.length >= CAREER_MAX_BATCH_ITEMS) return;
                   setSelected(current => {
@@ -920,14 +1013,15 @@ function TaskView({ taskId, navigate, openModelSettings, onStrictPractice }: {
                     return next;
                   });
                 }}
-                onOpen={() => setOpenPostingId(posting.id)} />)}
-            </ul>
-            <div className="career-detail-pane">
-              {openPosting && groups[tab].some(posting => posting.id === openPosting.id)
-                ? <PostingDetail task={current} posting={openPosting} busy={false} onUpdated={updatePosting} onReload={reloadPostings}
+                onOpen={() => setOpenPostingId(posting.id)} />;
+              })}
+            </ul> : <EmptyState isCompact title="当前筛选没有匹配的岗位" />}
+            <div className="career-detail-pane" hidden={!visiblePostings.length}>
+              {openPosting ? <PostingDetail task={current} posting={openPosting} radar={radarByPosting.get(openPosting)!}
+                  hidden={!openPostingVisible} busy={false} onUpdated={updatePosting} onReload={reloadPostings}
                   onOpenPreparation={preparationId => navigate({ page: 'career', preparationId })}
-                  onError={setError} onNotice={setNotice} />
-                : <p className="career-muted">选择左侧一个岗位，查看硬条件依据、匹配证据与可编辑招呼语。</p>}
+                  onError={setError} onNotice={setNotice} /> : null}
+              {!openPostingVisible ? <p className="career-muted">选择左侧一个岗位，查看硬条件依据、匹配证据与可编辑招呼语。</p> : null}
             </div>
           </div>
           : <EmptyState isCompact title={tab === 'eligible' ? '还没有可投递岗位' : '这一类暂时没有记录'} description={tab === 'eligible' ? '需复核与已排除的记录仍然在对应标签里。' : '切回其他分组可以继续核对岗位记录。'} />}
@@ -1311,6 +1405,6 @@ export function CareerPanel({ route, navigate, openModelSettings, openResumeLibr
 }) {
   if (route.batchId) return <BatchView batchId={route.batchId} navigate={navigate} />;
   if (route.preparationId) return <PreparationView key={route.preparationId} preparationId={route.preparationId} navigate={navigate} onStartPractice={onStrictPractice} />;
-  if (route.taskId) return <TaskView taskId={route.taskId} navigate={navigate} openModelSettings={openModelSettings} onStrictPractice={preparationId => navigate({ page: 'career', preparationId })} />;
+  if (route.taskId) return <TaskView key={route.taskId} taskId={route.taskId} navigate={navigate} openModelSettings={openModelSettings} onStrictPractice={preparationId => navigate({ page: 'career', preparationId })} />;
   return <CareerLanding navigate={navigate} openModelSettings={openModelSettings} openResumeLibrary={openResumeLibrary} />;
 }
