@@ -2,6 +2,7 @@ packages:
   - packages/*
   - apps/*
 allowBuilds:
+  '@astryxdesign/cli': set this to true or false
   '@astryxdesign/core': false
   bun: set this to true or false
   esbuild: set this to true or false
