@@ -196,6 +196,7 @@ CREATE TABLE IF NOT EXISTS app_career_task_postings (
   greeting_revision integer NOT NULL DEFAULT 0,
   owner_review text,
   revision integer NOT NULL DEFAULT 0,
+  observed_at text NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f000Z','now')),
   created_at text NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f000Z','now')),
   updated_at text NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f000Z','now')),
   UNIQUE (task_id, posting_id)

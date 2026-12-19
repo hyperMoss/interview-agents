@@ -7,16 +7,16 @@ export const statusLabels: Record<Session['status'], string> = {
   preparing: '正在准备', awaiting_answer: '进行中', evaluating: '正在评估',
   completed: '已完成', failed: '生成失败', cancelled: '已取消',
 };
-export type Page = 'home' | 'history' | 'practice' | 'preparation' | 'preparationHistory' | 'algorithm' | 'bank' | 'model' | 'search' | 'data' | 'review' | 'career' | 'bossInbox' | 'resumeLibrary' | 'resumeStudio';
+export type Page = 'home' | 'history' | 'practice' | 'preparation' | 'preparationHistory' | 'algorithm' | 'bank' | 'model' | 'search' | 'data' | 'review' | 'career' | 'jdInsights' | 'bossInbox' | 'resumeLibrary' | 'resumeStudio';
 export type Route = {
   page: Page; sessionId?: string; view?: 'hot100' | 'patterns'; questionId?: number; patternId?: string;
   taskId?: string; batchId?: string; preparationId?: string; resumeId?: string; conversationId?:string;
 };
-const pages = z.enum(['home', 'history', 'practice', 'preparation', 'preparationHistory', 'algorithm', 'bank', 'model', 'search', 'data', 'review', 'career', 'bossInbox', 'resumeLibrary', 'resumeStudio']);
+const pages = z.enum(['home', 'history', 'practice', 'preparation', 'preparationHistory', 'algorithm', 'bank', 'model', 'search', 'data', 'review', 'career', 'jdInsights', 'bossInbox', 'resumeLibrary', 'resumeStudio']);
 const paths: Record<Page, string> = {
   home: 'home', history: 'interviews/history', practice: 'interviews', preparation: 'preparation', preparationHistory:'preparation/history', algorithm: 'algorithms',
   bank: 'bank', model: 'settings/models', search: 'settings/search', data: 'settings/data', review: 'review',
-  career: 'career', bossInbox:'boss-conversations', resumeLibrary: 'resumes/attachments', resumeStudio: 'resumes',
+  career: 'career', jdInsights: 'career/insights', bossInbox:'boss-conversations', resumeLibrary: 'resumes/attachments', resumeStudio: 'resumes',
 };
 /** The attachments page used to be its own module; the unified resume library keeps the old URLs working. */
 export const resumeAttachmentsPath = '#/resumes/attachments';
@@ -51,6 +51,7 @@ export function parseRoute(hash: string): Route | null {
     const id = z.uuid().safeParse(parts[1]);
     return { page: 'practice', ...(id.success ? { sessionId: id.data } : {}) };
   }
+  if (parts[0] === 'career' && parts[1] === 'insights') return { page: 'jdInsights' };
   if (parts[0] === 'career') {
     // A malformed career deep link still opens the landing page instead of a dead route.
     const id = z.uuid().safeParse(parts[2]);

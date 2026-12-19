@@ -188,4 +188,19 @@ describe('native SQLite persistence',()=>{
     }finally{await service.close();}
   });
 
+  it('streams rows via pool.each with _at Date decoding and empty sets',async()=>{
+    const {pool}=await fixture();
+    const emptyRows: unknown[]=[];
+    await pool.each('SELECT id, created_at FROM app_career_tasks WHERE owner = $1',[crypto.randomUUID()],row=>emptyRows.push(row));
+    expect(emptyRows).toEqual([]);
+    const jobA=crypto.randomUUID(),jobB=crypto.randomUUID();
+    await pool.query('INSERT INTO app_deletions(job_id) VALUES($1)',[jobA]);
+    await pool.query('INSERT INTO app_deletions(job_id) VALUES($1)',[jobB]);
+    const streamed: {job_id?: unknown; created_at?: unknown}[]=[];
+    await pool.each('SELECT job_id, created_at FROM app_deletions ORDER BY job_id ASC',[],row=>streamed.push(row));
+    expect(streamed).toHaveLength(2);
+    expect(streamed.map(r=>r.job_id).sort()).toEqual([jobA,jobB].sort());
+    expect(streamed[0]?.created_at).toBeInstanceOf(Date);
+  });
+
 });

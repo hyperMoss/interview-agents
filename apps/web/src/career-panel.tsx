@@ -356,7 +356,7 @@ function CareerLanding({ navigate, openModelSettings, openResumeLibrary }: {
     </div>
 
     <div className="career-card">
-      <div className="form-heading"><h2>求职任务历史</h2><Button onClick={() => void tasks.refetch()} isDisabled={tasks.isFetching} label="重新读取" /></div>
+      <div className="form-heading"><h2>求职任务历史</h2><div className="career-actions"><Button label="查看全量 JD 要求看榜" onClick={() => navigate({ page: 'jdInsights' })} /><Button onClick={() => void tasks.refetch()} isDisabled={tasks.isFetching} label="重新读取" /></div></div>
       {tasks.isPending ? <p role="status">正在读取任务…</p> : null}
       {tasks.isError ? <Banner role="alert" status="error" title={`任务读取失败：${tasks.error.message}`} endContent={<Button onClick={() => void tasks.refetch()} label="重试" />} /> : null}
       {tasks.data && !tasks.data.length ? <EmptyState isCompact title="还没有求职任务" description="设置条件后手动开始第一个任务。" /> : null}
@@ -914,7 +914,7 @@ function TaskView({ taskId, navigate, openModelSettings, onStrictPractice }: {
       <h1 id="career-task-title">任务 {current.id.slice(0, 8)}</h1>
       <p>{[...current.policy.roleTargets.map(role => role === 'fullstack' ? '全栈' : 'Agent 开发'), ...(current.policy.customRoleKeywords ?? [])].join(' / ')} · {current.policy.cities.join(' / ')} · ≥{current.policy.salaryUpperMinCnyMonthly} 元/月 · 读取 {current.readCount}/{CAREER_MAX_POSTINGS} · 模型 {current.model?.label ?? '纯规则预览'}</p>
       {current.mode === 'preview' ? <Banner role="alert" status="info" title="岗位筛选与站内沟通" description="岗位已在系统保存并按条件分组。先复核直招依据，通过后勾选岗位，使用下方“仅立即沟通”；不要求本地简历或模型。" /> : null}
-      <p className="career-status-row"><TaskStateTag state={current.state} />{current.resumeTextSha256 ? <Badge label={`简历 ${shortHash(current.resumeTextSha256)}`} /> : <Badge label="仅站内自动招呼，无需本地简历" />}{current.attachmentSha256 ? <Badge label={`附件 ${shortHash(current.attachmentSha256)}`} /> : null}<Button size="sm" onClick={() => navigate({ page: 'career' })} label="返回求职首页" /></p>
+      <p className="career-status-row"><TaskStateTag state={current.state} />{current.resumeTextSha256 ? <Badge label={`简历 ${shortHash(current.resumeTextSha256)}`} /> : <Badge label="仅站内自动招呼，无需本地简历" />}{current.attachmentSha256 ? <Badge label={`附件 ${shortHash(current.attachmentSha256)}`} /> : null}<Button size="sm" onClick={() => navigate({ page: 'career' })} label="返回求职首页" /><Button size="sm" onClick={() => navigate({ page: 'jdInsights' })} label="查看全量 JD 要求看榜" /></p>
       <p className="career-muted">公司黑名单：{current.policy.companyBlacklistKeywords.length ? current.policy.companyBlacklistKeywords.join('、') : '未设置'} · AI 应用加分：{current.policy.preferAiApplication ? '是（仅并列排序）' : '否'}</p>
     </div>
     {settings.isError ? <Banner role="alert" status="error" title={`模型状态读取失败：${settings.error.message}`} /> : null}
