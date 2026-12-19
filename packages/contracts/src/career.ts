@@ -9,6 +9,14 @@ export { CAREER_DEFAULT_CITIES, CAREER_DEFAULT_CITY, CAREER_MAX_CITIES, bossCiti
 export const sha256Schema = z.string().regex(/^[0-9a-f]{64}$/);
 export const bossAutomationModeSchema=z.enum(['enabled','contact','search','manual','paused']);
 export type BossAutomationMode=z.infer<typeof bossAutomationModeSchema>;
+export const bossAutomationModeSourceSchema = z.enum(['env', 'override']);
+export type BossAutomationModeSource = z.infer<typeof bossAutomationModeSourceSchema>;
+export const bossAutomationModeUpdateSchema = z.strictObject({
+  requestId: z.uuid(),
+  mode: bossAutomationModeSchema,
+  confirmed: z.literal(true),
+});
+export type BossAutomationModeUpdate = z.infer<typeof bossAutomationModeUpdateSchema>;
 export const careerSiteSchema = z.literal('boss');
 export const careerRoleTargetSchema = z.enum(['fullstack', 'agent_development']);
 
@@ -230,6 +238,8 @@ export const bossEngineSchema = z.enum(['patchright', 'moli', 'playwright']);
 export type BossEngine = z.infer<typeof bossEngineSchema>;
 export const bossSessionViewSchema = z.strictObject({
   automationMode: bossAutomationModeSchema.optional(),
+  automationModeSource: bossAutomationModeSourceSchema.optional(),
+  envAutomationMode: bossAutomationModeSchema.optional(),
   site: careerSiteSchema, engine: bossEngineSchema, state: bossSessionStateSchema, reason: z.string().max(400).nullable(),
   accountMarker: z.string().regex(/^[0-9a-f]{16}$/).nullable(), generation: z.number().int().nonnegative(),
   humanWindow: z.enum(['none', 'open']), affectedTaskIds: z.array(z.uuid()).max(20), updatedAt: z.iso.datetime().nullable(),

@@ -7,26 +7,49 @@
 //   pnpm boss:login -- --owner <id>           # explicit owner (the interview_identity cookie value)
 import { openDatabase } from '../packages/database/src/client';
 import { careerDataDir, BrowserProfileStore } from '../packages/career/src/storage';
+import { CareerStore } from '../packages/career/src/store';
 import { readWorkerConfig } from '../packages/config/src/index';
 import { BossBrowser, BrowserUnavailable, liveBossProfile, redactError, redactUrl, type ObservedSession } from '../apps/worker/src/boss-browser';
 
 const config = readWorkerConfig();
-if(config.BOSS_AUTOMATION==='paused')throw new Error('BOSS_AUTOMATION_PAUSED: human recovery required; no browser was opened.');
 const engine = config.BOSS_BROWSER_ENGINE;
 const profileStore = new BrowserProfileStore(careerDataDir(config));
 const profile = liveBossProfile(config.BOSS_SITE_ORIGIN);
 const database = openDatabase(config.DATABASE_URL);
+const careerStore = new CareerStore(database.pool);
 
-function ownerArgument() {
+function isMissingTable(error: unknown, table: string) {
+  return error instanceof Error && new RegExp(`no such table:\\s*${table}\\b`, 'i').test(error.message);
+}
+
+async function throwPaused(): Promise<never> {
+  await database.pool.end().catch(() => {});
+  throw new Error('BOSS_AUTOMATION_PAUSED: human recovery required; no browser was opened.');
+}
+
+async function ownerArgument() {
   const index = process.argv.indexOf('--owner');
-  return index >= 0 ? process.argv[index + 1] : undefined;
+  if (index < 0) return undefined;
+  const value = process.argv[index + 1];
+  if (!value || value.startsWith('--')) {
+    process.stderr.write('boss_login_invalid_owner: --owner requires an owner id\n');
+    await database.pool.end().catch(() => {});
+    process.exit(1);
+  }
+  return value;
 }
 
 /** The profile path is derived from an owner id, so an existing session row names the profile to reuse. */
 async function newestOwner() {
-  const result = await database.pool.query("SELECT owner FROM app_career_browser_sessions WHERE site='boss' ORDER BY observed_at DESC LIMIT 1");
-  const owner = result.rows[0]?.owner;
-  return typeof owner === 'string' ? owner : null;
+  try {
+    const result = await database.pool.query("SELECT owner FROM app_career_browser_sessions WHERE site='boss' ORDER BY observed_at DESC LIMIT 1");
+    const owner = result.rows[0]?.owner;
+    return typeof owner === 'string' ? owner : null;
+  } catch (error) {
+    if (isMissingTable(error, 'app_career_browser_sessions')) return null;
+    await database.pool.end().catch(() => {});
+    throw error;
+  }
 }
 
 /** Redacted session line: state, driver, window and the fixed limitation text only. */
@@ -41,12 +64,26 @@ function describe(observed: ObservedSession) {
   };
 }
 
-const owner = ownerArgument() ?? await newestOwner();
+/** Fail closed on any unexpected DB or schema error so a persisted pause can never be bypassed. */
+async function modeOverrideFor(owner: string) {
+  try {
+    return await careerStore.automationModeOverride(owner);
+  } catch (error) {
+    if (isMissingTable(error, 'app_career_automation_settings')) return null;
+    await database.pool.end().catch(() => {});
+    throw error;
+  }
+}
+
+const owner = (await ownerArgument()) ?? await newestOwner();
 if (!owner) {
+  if (config.BOSS_AUTOMATION === 'paused') await throwPaused();
   process.stderr.write('boss_login_no_owner: open the app once so a BOSS session row exists, or pass --owner <id>\n');
   await database.pool.end();
   process.exit(1);
 }
+const effectiveMode = (await modeOverrideFor(owner)) ?? config.BOSS_AUTOMATION;
+if (effectiveMode === 'paused') await throwPaused();
 
 let browser: BossBrowser | null = null;
 let closing = false;
@@ -103,12 +140,18 @@ try {
   timer = setInterval(() => {
     if (observing) return;
     observing = true;
-    void controller.inspectSession().then(observed => {
-      if (observed.state !== previous) {
-        previous = observed.state;
-        process.stdout.write(`boss_login_state ${JSON.stringify(describe(observed))}\n`);
-      }
-    }).catch(() => {}).finally(() => { observing = false; });
+    void (async () => {
+      try {
+        const mode = (await careerStore.automationModeOverride(owner)) ?? config.BOSS_AUTOMATION;
+        if (mode === 'paused') return;
+        const observed = await controller.inspectSession();
+        if (observed.state !== previous) {
+          previous = observed.state;
+          process.stdout.write(`boss_login_state ${JSON.stringify(describe(observed))}\n`);
+        }
+      } catch {}
+      finally { observing = false; }
+    })();
   }, 10000);
 } catch (error) {
   // Profile preparation or the open itself threw: a lifecycle failure, so nothing is claimed as opened.

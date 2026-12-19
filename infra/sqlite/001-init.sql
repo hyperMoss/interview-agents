@@ -356,3 +356,11 @@ CREATE TABLE IF NOT EXISTS app_career_delivery_pacing (
   next_delivery_after_ms integer NOT NULL,
   updated_at text NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f000Z','now'))
 );
+
+CREATE TABLE IF NOT EXISTS app_career_automation_settings (
+  owner text NOT NULL,
+  site text NOT NULL CHECK (site = 'boss'),
+  mode text NOT NULL CHECK (mode IN ('enabled','contact','search','manual','paused')),
+  updated_at text NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f000Z','now')),
+  PRIMARY KEY (owner, site)
+);

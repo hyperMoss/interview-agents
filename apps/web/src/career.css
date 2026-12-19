@@ -14,6 +14,9 @@
 .career-fields{border:0;border-top:1px solid var(--border);padding:12px 0 0;margin:16px 0;display:flex;flex-wrap:wrap;align-items:center;gap:16px;min-width:0}
 .career-fields legend{font-weight:600;font-size:13px;padding:0 6px 0 0}
 .career-actions{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:14px}
+.career-mode-control{border-top:1px solid var(--border);margin-top:14px;padding-top:14px}
+.career-mode-row{display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end;margin-bottom:8px}
+.career-mode-select{flex:1 1 240px;min-width:0}
 .career-blockers{margin:12px 0 0;padding-left:18px;color:#a12837;font-size:12px}
 .career-task-list,.career-posting-list,.career-library-list{list-style:none;margin:12px 0 0;padding:0}
 .career-task-row{display:block;width:100%;text-align:left;background:#f8faff;border:1px solid var(--border);border-radius:10px;padding:12px 14px;margin-bottom:10px;cursor:pointer;font:inherit;color:inherit}
@@ -70,7 +73,7 @@
 @media(max-width:680px){
   .career-card,.career-library{padding:16px}
   .career-selection{align-items:flex-start;flex-direction:column}
-  .career-actions .astryx-button,.career .panel-actions .astryx-button{width:100%;margin-left:0}
+  .career-actions .astryx-button,.career-mode-row .astryx-button,.career .panel-actions .astryx-button{width:100%;margin-left:0}
 }
 
 .career .form-heading{flex-wrap:wrap}.career .form-heading h2{flex-shrink:0}

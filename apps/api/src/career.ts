@@ -9,7 +9,7 @@ import { evaluatePosting, orderShortlist } from '../../../packages/career/src/fi
 import { validateEditedQuestionSources } from '../../../packages/career/src/provenance';
 import { CAREER_JD_CORPUS_LIMIT, careerJdCorpusSourceFilterSchema, type CareerJdCorpusSourceFilter } from '../../../packages/contracts/src/career-insights';
 import {
-  careerContactRetrySchema, careerContactApprovalSchema, careerContactApprovalViewSchema, careerContactViewSchema, careerPostingReinspectSchema, bossSiteResumeInspectSchema, careerBindResumeSchema, bossSessionClearSchema, bossSessionViewSchema, careerApprovalSchema, careerBatchViewSchema, careerCancelSchema, careerDeleteTaskSchema,
+  careerContactRetrySchema, careerContactApprovalSchema, careerContactApprovalViewSchema, careerContactViewSchema, careerPostingReinspectSchema, bossSiteResumeInspectSchema, careerBindResumeSchema, bossAutomationModeUpdateSchema, bossSessionClearSchema, bossSessionViewSchema, careerApprovalSchema, careerBatchViewSchema, careerCancelSchema, careerDeleteTaskSchema,
   careerItemReconcileSchema, careerItemResumeAttachmentSchema, careerItemRetrySchema, careerPolicySchema,
   careerPostingPatchSchema, careerResumeCommandSchema, careerRetryGenerationSchema, careerTaskCreateSchema,
   careerTaskPostingViewSchema, careerTaskViewSchema, type CareerBatchView, type CareerTaskState, type CareerTaskView,
@@ -126,8 +126,23 @@ export class CareerService {
     });
   }
 
+  private automationMode(owner: string) {
+    return this.store.effectiveAutomationMode(owner, this.config.BOSS_AUTOMATION);
+  }
+
+  private async requireAutomationMode(owner: string, allowed: readonly string[], pausedMessage: string, disallowedMessage: string) {
+    const { mode } = await this.automationMode(owner);
+    if (mode === 'paused') throw new ConflictException(pausedMessage);
+    if (!allowed.includes(mode)) throw new ConflictException(disallowedMessage);
+  }
+
   async createTask(owner: string, raw: unknown) {
-    if(!['enabled','contact','search'].includes(this.config.BOSS_AUTOMATION))throw new ConflictException('当前仅允许手动登录与检查，自动搜索和投递未启用。');
+    await this.requireAutomationMode(
+      owner,
+      ['enabled', 'contact', 'search'],
+      'BOSS 自动化已暂停；请先确认风控已处理并在本机 BOSS 会话卡片解除暂停，再新建搜索任务。',
+      '当前仅允许手动登录与检查，自动搜索和投递未启用。',
+    );
     const input = careerTaskCreateSchema.parse(raw);
     const requestHash = digest({ kind: 'create-career-task', input });
     const command = await this.store.findCommand(owner, input.requestId);
@@ -156,12 +171,22 @@ export class CareerService {
   }
   async listContacts(owner:string,taskId:string){await this.taskRow(owner,taskId);return(await this.store.contacts(owner,taskId)).map(row=>this.contactView(row));}
   async retryContact(owner:string,taskId:string,contactId:string,raw:unknown){
-    if(!['enabled','contact'].includes(this.config.BOSS_AUTOMATION))throw new ConflictException('仅沟通模式尚未启用。');
+    await this.requireAutomationMode(
+      owner,
+      ['enabled', 'contact'],
+      'BOSS 自动化已暂停；请先确认风控已处理并在本机 BOSS 会话卡片切换模式。',
+      '仅沟通模式尚未启用。',
+    );
     await this.store.retryContact(owner,taskId,contactId,careerContactRetrySchema.parse(raw));
     return this.listContacts(owner,taskId);
   }
   async approveContacts(owner:string,taskId:string,raw:unknown){
-    if(!['enabled','contact'].includes(this.config.BOSS_AUTOMATION))throw new ConflictException('仅沟通模式尚未启用，当前不会点击立即沟通。');
+    await this.requireAutomationMode(
+      owner,
+      ['enabled', 'contact'],
+      'BOSS 自动化已暂停；请先确认风控已处理并在本机 BOSS 会话卡片切换模式，当前不会点击立即沟通。',
+      '仅沟通模式尚未启用，当前不会点击立即沟通。',
+    );
     const input=careerContactApprovalSchema.parse(raw);
     const approvalId=await this.store.approveContacts(owner,taskId,input);
     const contacts=(await this.store.contacts(owner,taskId)).filter(row=>row.approval_id===approvalId).map(row=>this.contactView(row));
@@ -236,7 +261,12 @@ export class CareerService {
   }
 
   async approve(owner: string, taskId: string, raw: unknown) {
-    if(this.config.BOSS_AUTOMATION!=='enabled')throw new ConflictException('自动投递未启用，当前不会发起沟通或发送简历。');
+    await this.requireAutomationMode(
+      owner,
+      ['enabled'],
+      'BOSS 自动化已暂停；请先确认风控已处理并在本机 BOSS 会话卡片切换模式，当前不会发起沟通或发送简历。',
+      '自动投递未启用，当前不会发起沟通或发送简历。',
+    );
     const input = careerApprovalSchema.parse(raw);
     const task = await this.taskRow(owner, taskId);
     // These early checks are only fast, clear messages; replay, digest, item state and reservations
@@ -292,6 +322,12 @@ export class CareerService {
   }
 
   async resumeTask(owner: string, taskId: string, raw: unknown) {
+    await this.requireAutomationMode(
+      owner,
+      ['enabled', 'contact', 'search'],
+      'BOSS 自动化已暂停；请先确认风控已处理并在本机 BOSS 会话卡片解除暂停，再恢复任务。',
+      '当前仅允许手动登录与检查，自动搜索和投递未启用。',
+    );
     const input = careerResumeCommandSchema.parse(raw);
     const task = await this.taskRow(owner, taskId);
     if (task.status !== 'paused') throw new ConflictException('只有已暂停的任务可以恢复。');
@@ -315,6 +351,12 @@ export class CareerService {
   }
 
   async resumeBatch(owner: string, batchId: string, raw: unknown) {
+    await this.requireAutomationMode(
+      owner,
+      ['enabled'],
+      'BOSS 自动化已暂停；请先确认风控已处理并在本机 BOSS 会话卡片切换模式，再恢复批次。',
+      '自动投递未启用，当前不会恢复投递批次。',
+    );
     const input = careerResumeCommandSchema.parse(raw);
     const batch = await this.store.batch(owner, batchId);
     if (!batch) throw new NotFoundException('批次不存在。');
@@ -342,6 +384,12 @@ export class CareerService {
   }
 
   async retryItem(owner: string, batchId: string, itemId: string, raw: unknown) {
+    await this.requireAutomationMode(
+      owner,
+      ['enabled'],
+      'BOSS 自动化已暂停；请先确认风控已处理并在本机 BOSS 会话卡片切换模式，再重试投递。',
+      '自动投递未启用，当前不会重试投递。',
+    );
     const input = careerItemRetrySchema.parse(raw);
     const batch = await this.store.batch(owner, batchId);
     if (!batch) throw new NotFoundException('批次不存在。');
@@ -359,6 +407,12 @@ export class CareerService {
   }
 
   async reconcileItem(owner: string, batchId: string, itemId: string) {
+    await this.requireAutomationMode(
+      owner,
+      ['enabled'],
+      'BOSS 自动化已暂停；请先确认风控已处理并在本机 BOSS 会话卡片切换模式，再核对投递结果。',
+      '自动投递未启用，当前不会访问站点核对结果。',
+    );
     const batch = await this.store.batch(owner, batchId);
     if (!batch) throw new NotFoundException('批次不存在。');
     const item = await this.store.batchItem(owner, batchId, itemId);
@@ -371,6 +425,12 @@ export class CareerService {
   }
 
   async resumeAttachment(owner: string, batchId: string, itemId: string, raw: unknown) {
+    await this.requireAutomationMode(
+      owner,
+      ['enabled'],
+      'BOSS 自动化已暂停；请先确认风控已处理并在本机 BOSS 会话卡片切换模式，再继续发送附件。',
+      '自动投递未启用，当前不会发送简历附件。',
+    );
     const input = careerItemResumeAttachmentSchema.parse(raw);
     const batch = await this.store.batch(owner, batchId);
     if (!batch) throw new NotFoundException('批次不存在。');
@@ -409,6 +469,12 @@ export class CareerService {
   }
 
   async retryGeneration(owner: string, taskId: string, raw: unknown) {
+    await this.requireAutomationMode(
+      owner,
+      ['enabled', 'contact', 'search'],
+      'BOSS 自动化已暂停；请先确认风控已处理并在本机 BOSS 会话卡片解除暂停，再重试生成。',
+      '当前仅允许手动登录与检查，自动搜索和投递未启用。',
+    );
     const input = careerRetryGenerationSchema.parse(raw);
     const task = await this.taskRow(owner, taskId);
     if (!task.model_source?.connectionId) throw new ConflictException('此任务未绑定 AI 模型，不能重试生成。');
@@ -425,10 +491,15 @@ export class CareerService {
 
   // ---------- session ----------
   private async sessionView(owner: string) {
-    const session = await this.store.session(owner);
-    const tasks = await this.pool.query("SELECT id FROM app_career_tasks WHERE owner=$1 AND status IN ('active','paused') ORDER BY created_at DESC LIMIT 20", [owner]);
+    const [session, modeInfo, tasks] = await Promise.all([
+      this.store.session(owner),
+      this.automationMode(owner),
+      this.pool.query("SELECT id FROM app_career_tasks WHERE owner=$1 AND status IN ('active','paused') ORDER BY created_at DESC LIMIT 20", [owner]),
+    ]);
     return bossSessionViewSchema.parse({
-      automationMode:this.config.BOSS_AUTOMATION,
+      automationMode: modeInfo.mode,
+      automationModeSource: modeInfo.source,
+      envAutomationMode: modeInfo.envMode,
       site: 'boss', engine: session?.engine ?? (this.config.BOSS_BROWSER_ENGINE ?? 'patchright'), state: session?.state ?? 'absent',
       reason: session?.reason ?? null, accountMarker: session?.account_marker ?? null, generation: session?.profile_generation ?? 0,
       humanWindow: session?.human_window ?? 'none', affectedTaskIds: tasks.rows.map(row => z.object({ id: z.uuid() }).parse(row).id),
@@ -440,8 +511,19 @@ export class CareerService {
     return this.sessionView(owner);
   }
 
+  async updateAutomationMode(owner: string, raw: unknown) {
+    const input = bossAutomationModeUpdateSchema.parse(raw);
+    await this.store.setAutomationModeCommand(owner, input.requestId, input.mode);
+    return this.sessionView(owner);
+  }
+
   async openSession(owner: string) {
-    if(this.config.BOSS_AUTOMATION==='paused')throw new ConflictException('BOSS 自动化已暂停；请先人工处理风控。当前不会打开浏览器或访问站点。');
+    await this.requireAutomationMode(
+      owner,
+      ['enabled', 'contact', 'search', 'manual'],
+      'BOSS 自动化已暂停；请先确认风控已处理并在页面解除暂停。当前不会打开浏览器或访问站点。',
+      'BOSS 自动化已暂停；请先确认风控已处理并在页面解除暂停。当前不会打开浏览器或访问站点。',
+    );
     const current = await this.store.session(owner);
     if (!current || current.state === 'absent') await this.store.writeSession(owner, { state: 'starting', reason: '正在启动本机专用 BOSS 会话。' });
     const workId = await this.enqueue({ owner, kind: 'session', requestHash: `session:open:${owner}:${(current?.profile_generation ?? 0)}:${Date.now()}`, payload: { action: 'open' } });
@@ -450,7 +532,12 @@ export class CareerService {
   }
 
   async checkSession(owner: string, captureControls=false) {
-    if(this.config.BOSS_AUTOMATION==='paused')throw new ConflictException('BOSS 自动化已暂停；当前不会检查或刷新站点。');
+    await this.requireAutomationMode(
+      owner,
+      ['enabled', 'contact', 'search', 'manual'],
+      'BOSS 自动化已暂停；请先确认风控已处理并在页面解除暂停。当前不会检查或刷新站点。',
+      'BOSS 自动化已暂停；请先确认风控已处理并在页面解除暂停。当前不会检查或刷新站点。',
+    );
     const current = await this.store.session(owner);
     const workId = await this.enqueue({ owner, kind: 'session', requestHash: `session:check:${owner}:${(current?.profile_generation ?? 0)}:${Date.now()}`, payload: { action: 'check', captureControls } });
     await this.waitForSession(owner, current?.observed_at.getTime() ?? 0);
@@ -458,7 +545,12 @@ export class CareerService {
   }
 
   async reinspectPosting(owner:string,taskId:string,postingId:string,raw:unknown){
-    if(!['enabled','contact','search'].includes(this.config.BOSS_AUTOMATION))throw new ConflictException('自动搜索未启用。');
+    await this.requireAutomationMode(
+      owner,
+      ['enabled', 'contact', 'search'],
+      'BOSS 自动化已暂停；请先确认风控已处理并在页面解除暂停。',
+      '自动搜索未启用。',
+    );
     const input=careerPostingReinspectSchema.parse(raw);
     const task=await this.taskRow(owner,taskId);
     const posting=await this.store.getTaskPosting(owner,postingId);
@@ -469,7 +561,12 @@ export class CareerService {
   }
 
   async inspectSiteResume(owner: string, raw: unknown) {
-    if(this.config.BOSS_AUTOMATION==='paused')throw new ConflictException('BOSS 自动化已暂停。');
+    await this.requireAutomationMode(
+      owner,
+      ['enabled', 'contact', 'search', 'manual'],
+      'BOSS 自动化已暂停。',
+      'BOSS 自动化已暂停。',
+    );
     const input=bossSiteResumeInspectSchema.parse(raw);
     const workId=await this.enqueue({owner,kind:'session',requestHash:`session:resume:${owner}:${Date.now()}`,payload:{action:'check',inspectResumeName:input.expectedName}});
     return {workId};
@@ -634,6 +731,11 @@ export class CareerController {
   @Get('career/boss/session')
   session(@Req() req: Request) {
     return this.service.session(ownerOf(req));
+  }
+
+  @Patch('career/boss/session/automation-mode')
+  updateAutomationMode(@Req() req: Request, @Body() body: unknown) {
+    return this.service.updateAutomationMode(ownerOf(req), body);
   }
 
   @Post('career/boss/session/open')

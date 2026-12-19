@@ -4,8 +4,9 @@ import {
   type BossSessionView, type CareerBatchItemView, type CareerDecision, type CareerTaskPostingView,
 } from '../packages/contracts/src/career';
 import {
-  actionLabels, approvalBlockers, approvalItems, approvalWarnings, batchItemActions, batchOutcome, canApprovePosting, formatSalary, greetingProblem,
-  groupPostings, matchCoverage, preparationSummary, sessionGuidance, taskPauseRequiresSessionReady, taskWarning, type CareerReasonCode,
+  actionLabels, approvalBlockers, approvalItems, approvalWarnings, automationModeBlocker, automationModeConfirmCopy, batchItemActions, batchOutcome,
+  canApprovePosting, formatSalary, greetingProblem, groupPostings, matchCoverage, preparationSummary, sessionGuidance, taskPauseRequiresSessionReady,
+  taskWarning, type CareerReasonCode,
 } from '../apps/web/src/career-view';
 import { personalizedPreparationSchema } from '../packages/contracts/src/preparation';
 
@@ -170,6 +171,35 @@ describe('career session guidance', () => {
     expect(headed.text).toContain('本机弹出的浏览器窗口');
     expect(sessionGuidance(session('ready', 'open')).tone).toBe('ready');
     expect(sessionGuidance(session('restricted')).text).toContain('不会尝试绕过');
+  });
+
+  it('reports paused automation mode accurately across guidance, blockers and confirmation copy', () => {
+    const pausedSession: BossSessionView = { ...session('absent'), automationMode: 'paused' };
+    const guidance = sessionGuidance(pausedSession);
+    expect(guidance.tone).toBe('blocked');
+    expect(guidance.text).toContain('严格暂停');
+    expect(guidance.text).not.toContain('点“打开 BOSS 登录/验证”');
+
+    expect(automationModeBlocker('paused')).toContain('已暂停');
+    expect(automationModeBlocker('manual')).toContain('仅允许手动登录');
+    expect(automationModeBlocker('contact')).toBe('');
+
+    expect(approvalBlockers({ selected: [eligible], greetings: {}, resumeVersionId: crypto.randomUUID(), session: pausedSession }))
+      .toContain('BOSS 自动化已暂停，不能批准外发；请先确认风控已处理并切换自动化模式。');
+
+    const resumeCopy = automationModeConfirmCopy('paused', 'contact');
+    expect(resumeCopy.variant).toBe('primary');
+    expect(resumeCopy.title).toContain('解除暂停');
+    expect(resumeCopy.description).toContain('不修改 .env');
+    expect(resumeCopy.description).toContain('不代表平台风控已自动解除');
+
+    const pauseCopy = automationModeConfirmCopy('contact', 'paused');
+    expect(pauseCopy.variant).toBe('destructive');
+    expect(pauseCopy.title).toContain('立即暂停');
+
+    const switchCopy = automationModeConfirmCopy('contact', 'search');
+    expect(switchCopy.variant).toBe('primary');
+    expect(switchCopy.title).toContain('切换');
   });
 });
 
