@@ -7,6 +7,7 @@ import { ResumeFileStore, careerDataDir } from '../../../packages/career/src/sto
 import { digest, normalizeSourceText, deliveryAuthorized } from '../../../packages/career/src/domain';
 import { evaluatePosting, orderShortlist } from '../../../packages/career/src/filters';
 import { validateEditedQuestionSources } from '../../../packages/career/src/provenance';
+import { CAREER_JD_CORPUS_LIMIT, careerJdCorpusSourceFilterSchema, type CareerJdCorpusSourceFilter } from '../../../packages/contracts/src/career-insights';
 import {
   careerContactRetrySchema, careerContactApprovalSchema, careerContactApprovalViewSchema, careerContactViewSchema, careerPostingReinspectSchema, bossSiteResumeInspectSchema, careerBindResumeSchema, bossSessionClearSchema, bossSessionViewSchema, careerApprovalSchema, careerBatchViewSchema, careerCancelSchema, careerDeleteTaskSchema,
   careerItemReconcileSchema, careerItemResumeAttachmentSchema, careerItemRetrySchema, careerPolicySchema,
@@ -71,6 +72,10 @@ export class CareerService {
   readonly bank: QuestionBank;
   private readonly pool: Pool;
   private readonly queue;
+  jdCorpus(owner: string, source: CareerJdCorpusSourceFilter = 'all') {
+    return this.store.listOwnerJdCorpus(owner, CAREER_JD_CORPUS_LIMIT, source);
+  }
+
   constructor(readonly config: ApiConfig) {
     this.pool = openDatabase(config.DATABASE_URL).pool;
     this.store = new CareerStore(this.pool);
@@ -656,6 +661,13 @@ export class CareerController {
   @Post('career/tasks')
   createTask(@Req() req: Request, @Body() body: unknown) {
     return this.service.createTask(ownerOf(req), body);
+  }
+
+  @Get('career/jd-corpus')
+  jdCorpus(@Req() req: Request, @Query('source') source?: string) {
+    const parsed = careerJdCorpusSourceFilterSchema.safeParse(source ?? 'all');
+    if (!parsed.success) throw new BadRequestException('无效的采集来源筛选。');
+    return this.service.jdCorpus(ownerOf(req), parsed.data);
   }
 
   @Get('career/tasks')

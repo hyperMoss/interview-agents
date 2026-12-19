@@ -1,0 +1,122 @@
+.jd-insights,
+.jd-insights-detail {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.jd-insights-header,
+.jd-insights-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--spacing-2, .5rem);
+}
+
+.jd-insights-header {
+  justify-content: space-between;
+  gap: var(--spacing-4, 1rem);
+}
+
+.jd-insights-overview,
+.jd-insights-comparison,
+.jd-insights-filters {
+  display: grid;
+  gap: var(--spacing-4, 1rem);
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+}
+
+.jd-insights-overview article,
+.jd-insights-card {
+  min-inline-size: 0;
+  padding: var(--spacing-4, 1rem);
+  border: 1px solid var(--border);
+  border-radius: var(--radius, .75rem);
+  background: var(--color-background-primary, Canvas);
+}
+
+.jd-insights-overview article,
+.jd-insights-card,
+.jd-insights-detail {
+  display: grid;
+  align-content: start;
+  gap: var(--spacing-3, .75rem);
+}
+
+.jd-insights :is(h1, h2, p),
+.jd-insights-detail :is(h3, p) {
+  margin: 0;
+}
+
+.jd-insights-overview h2 {
+  font-size: 1rem;
+}
+
+.jd-insights-overview strong {
+  font-size: 1.65rem;
+}
+
+.jd-insights-filters > *,
+.jd-insights-tabs,
+.jd-insights-actions > * {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
+.jd-insights-tabs [role='tablist'] {
+  flex-wrap: wrap;
+}
+
+.jd-insights-filters {
+  align-items: end;
+}
+
+.jd-insights-tokenizer {
+  grid-column: 1 / -1;
+}
+
+.jd-insights-list {
+  display: grid;
+  gap: var(--spacing-2, .5rem);
+  padding-inline-start: 1.4rem;
+  margin: 0;
+}
+
+.jd-insights-list li > * {
+  margin-block: var(--spacing-1, .25rem);
+  margin-inline-end: var(--spacing-2, .5rem);
+}
+
+.jd-insights-list progress {
+  inline-size: min(8rem, 95%);
+  accent-color: var(--accent);
+}
+
+.jd-insights-quote {
+  margin: 0;
+  padding-inline-start: var(--spacing-3, .75rem);
+  border-inline-start: .2rem solid var(--border);
+}
+
+.jd-insights-quote blockquote {
+  white-space: pre-wrap;
+  margin: var(--spacing-2, .5rem) 0;
+}
+
+.jd-insights pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 42rem) {
+  .jd-insights-overview {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .jd-insights-tabs [role='tablist'] > * {
+    flex: 1 0 45%;
+  }
+
+  .jd-insights-list small {
+    display: block;
+  }
+}

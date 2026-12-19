@@ -47,3 +47,9 @@ describe('resume library navigation entry', () => {
     expect(moduleTitle('resumeLibrary')).toBe('简历管理 / 简历库');
   });
 });
+
+it('round-trips the JD insights route and titles its navigation entry', () => {
+  expect(parseRoute('#/career/insights')).toEqual({ page: 'jdInsights' });
+  expect(routeHash({ page: 'jdInsights' })).toBe('#/career/insights');
+  expect(moduleTitle('jdInsights')).toBe('求职管理 / JD 要求看榜');
+});

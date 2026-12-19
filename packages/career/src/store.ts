@@ -1,3 +1,4 @@
+import { CAREER_JD_CORPUS_LIMIT, careerJdCorpusResponseSchema, type CareerJdCorpusItem, type CareerJdCorpusResponse, type CareerJdCorpusSourceFilter } from '../../contracts/src/career-insights';
 import type { Pool, PoolClient } from "../../database/src/sqlite";
 import { z } from 'zod';
 import { CAREER_MAX_BATCH_ITEMS, careerContactRetrySchema, careerContactStateSchema, careerEffectEvidenceSchema, careerContactApprovalSchema, careerManualModelSourceSchema, careerDeliveryAttributionSchema, careerBatchStateSchema, careerConversationStateSchema, careerAttachmentStateSchema, careerDecisionSchema, careerGreetingSchema, careerMatchSchema, careerPauseReasonSchema, careerPolicySchema, careerTaskPhaseSchema, bossSessionStateSchema, bossEngineSchema, observedPostingSchema, type BossAutomationMode } from '../../contracts/src/career';
@@ -7,6 +8,8 @@ import { autoPromoteReview } from './filters';
 
 // Single business writer for career `app` tables. API and Worker both use this module;
 // the Agent never writes these tables and only owns agent_runtime.
+
+const contactedSql = `CASE WHEN EXISTS (SELECT 1 FROM json_each(tp.decision,'$.reasons') r WHERE r.value->>'code'='already_contacted') OR EXISTS (SELECT 1 FROM app_career_applications a WHERE a.owner=tp.owner AND a.site='boss' AND a.posting_id=tp.posting_id AND a.state IN ('conversation_confirmed','awaiting_consent','attachment_confirmed')) OR EXISTS (SELECT 1 FROM app_career_contacts c WHERE c.owner=tp.owner AND c.posting_id=tp.posting_id AND c.state IN ('confirmed','already_contacted')) THEN 1 ELSE 0 END`;
 
 export const resumeRowSchema = z.object({
   id: z.uuid(), owner: z.string(), label: z.string(), text: z.string(), text_sha256: z.string(),
@@ -34,7 +37,7 @@ const taskPostingRowSchema = z.object({
   snapshot_hash: z.string(), disposition: z.enum(['eligible', 'excluded', 'needs_review']), decision: careerDecisionSchema,
   match: careerMatchSchema.nullable(), greeting: careerGreetingSchema.nullable(), greeting_revision: z.number(),
   owner_review: z.object({ decision: z.enum(['confirmed_direct', 'excluded', 'unresolved']), note: z.string(), source: z.string() }).nullable(),
-  revision: z.number(), created_at: z.date(), updated_at: z.date(),
+  revision: z.number(), observed_at: z.date().nullable().optional(), created_at: z.date(), updated_at: z.date(),
   salary_raw: z.string().optional(), title: z.string().optional(), company: z.string().optional(), location: z.string().optional(),
 }).transform(row => ({ ...row, disposition: row.disposition === 'needs_review' ? 'eligible' as const : row.disposition, decision: autoPromoteReview(row.decision) }));
 export type TaskPostingRow = z.infer<typeof taskPostingRowSchema>;
@@ -734,13 +737,13 @@ export class CareerStore {
     if (input.existingRevision === null) {
       // A late scan result never recreates a snapshot for a task that was deleted or cancelled meanwhile.
       const result = await this.pool.query(
-        "INSERT INTO app_career_task_postings(id,owner,task_id,posting_id,observed,snapshot_hash,disposition,decision,match,greeting)\n         SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10 FROM app_career_tasks t WHERE t.id=$3 AND t.owner=$2 AND t.status<>'cancelled'\n         RETURNING revision",
+        "INSERT INTO app_career_task_postings(id,owner,task_id,posting_id,observed,snapshot_hash,disposition,decision,match,greeting,observed_at)\n         SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,(strftime('%Y-%m-%dT%H:%M:%f000Z','now')) FROM app_career_tasks t WHERE t.id=$3 AND t.owner=$2 AND t.status<>'cancelled'\n         RETURNING revision",
         [input.id, owner, input.taskId, input.postingId, JSON.stringify(input.observed), input.snapshotHash, input.disposition, JSON.stringify(input.decision), input.match === null ? null : JSON.stringify(input.match), input.greeting === null ? null : JSON.stringify(input.greeting)],
       );
       return result.rows[0] ? z.object({ revision: z.number() }).parse(result.rows[0]).revision : null;
     }
     const result = await this.pool.query(
-      "UPDATE app_career_task_postings AS tp SET observed=$3,snapshot_hash=$4,disposition=$5,decision=$6,match=$7,greeting=COALESCE(tp.greeting,$8),revision=tp.revision+1,updated_at=(strftime('%Y-%m-%dT%H:%M:%f000Z','now'))\n       FROM app_career_tasks t\n       WHERE tp.id=$1 AND tp.owner=$2 AND tp.revision=$9 AND t.id=tp.task_id AND t.status<>'cancelled' RETURNING revision",
+      "UPDATE app_career_task_postings AS tp SET observed=$3,snapshot_hash=$4,disposition=$5,decision=$6,match=$7,greeting=COALESCE(tp.greeting,$8),revision=tp.revision+1,observed_at=(strftime('%Y-%m-%dT%H:%M:%f000Z','now')),updated_at=(strftime('%Y-%m-%dT%H:%M:%f000Z','now'))\n       FROM app_career_tasks t\n       WHERE tp.id=$1 AND tp.owner=$2 AND tp.revision=$9 AND t.id=tp.task_id AND t.status<>'cancelled' RETURNING revision",
       [input.id, owner, JSON.stringify(input.observed), input.snapshotHash, input.disposition, JSON.stringify(input.decision), input.match === null ? null : JSON.stringify(input.match), input.greeting === null ? null : JSON.stringify(input.greeting), input.existingRevision],
     );
     if (!result.rows[0]) throw new CareerConflict('POSTING_CHANGED', 'POSTING_CHANGED');
@@ -763,7 +766,7 @@ export class CareerStore {
       const approved=await client.query('SELECT id FROM app_career_batch_items WHERE task_posting_id=$1 UNION ALL SELECT id FROM app_career_contacts WHERE task_posting_id=$1 LIMIT 1',[posting.id]);
       if(approved.rows.length)throw new CareerConflict('POSTING_APPROVED','已批准的快照不能重读覆盖。');
       await client.query("UPDATE app_career_postings SET title=$3,company=$4,location=$5,salary_raw=$6,updated_at=(strftime('%Y-%m-%dT%H:%M:%f000Z','now')) WHERE id=$1 AND owner=$2",[posting.posting_id,owner,input.observed.title,input.observed.company,input.observed.location,input.observed.salaryRaw]);
-      await client.query("UPDATE app_career_task_postings SET observed=$3,snapshot_hash=$4,decision=$5,disposition=$6,match=NULL,greeting=NULL,revision=revision+1,updated_at=(strftime('%Y-%m-%dT%H:%M:%f000Z','now')) WHERE id=$1 AND owner=$2",[posting.id,owner,JSON.stringify(input.observed),digest(input.observed),JSON.stringify(input.decision),input.decision.disposition]);
+      await client.query("UPDATE app_career_task_postings SET observed=$3,snapshot_hash=$4,decision=$5,disposition=$6,match=NULL,greeting=NULL,revision=revision+1,observed_at=(strftime('%Y-%m-%dT%H:%M:%f000Z','now')),updated_at=(strftime('%Y-%m-%dT%H:%M:%f000Z','now')) WHERE id=$1 AND owner=$2",[posting.id,owner,JSON.stringify(input.observed),digest(input.observed),JSON.stringify(input.decision),input.decision.disposition]);
       await client.query("UPDATE app_career_tasks SET revision=revision+1,updated_at=(strftime('%Y-%m-%dT%H:%M:%f000Z','now')) WHERE id=$1 AND owner=$2",[task.id,owner]);
     });
   }
@@ -780,7 +783,7 @@ export class CareerStore {
 
   async listTaskPostings(owner: string, taskId: string) {
     const result = await this.pool.query(
-      "SELECT tp.*, p.title, p.company, p.location, p.salary_raw,\n        CASE WHEN EXISTS (SELECT 1 FROM json_each(tp.decision,'$.reasons') r WHERE r.value->>'code'='already_contacted') OR EXISTS (SELECT 1 FROM app_career_applications a WHERE a.owner=tp.owner AND a.site='boss' AND a.posting_id=tp.posting_id AND a.state IN ('conversation_confirmed','awaiting_consent','attachment_confirmed')) OR EXISTS (SELECT 1 FROM app_career_contacts c WHERE c.owner=tp.owner AND c.posting_id=tp.posting_id AND c.state IN ('confirmed','already_contacted')) THEN 1 ELSE 0 END AS contacted,\n        (SELECT json_object('id', pr.id, 'status', pr.status, 'revision', pr.revision) FROM app_career_preparations pr WHERE pr.task_posting_id=tp.id) AS preparation\n       FROM app_career_task_postings tp JOIN app_career_postings p ON p.id=tp.posting_id\n       WHERE tp.owner=$1 AND tp.task_id=$2 ORDER BY tp.created_at, tp.id",
+      `SELECT tp.*, p.title, p.company, p.location, p.salary_raw,\n        ${contactedSql} AS contacted,\n        (SELECT json_object('id', pr.id, 'status', pr.status, 'revision', pr.revision) FROM app_career_preparations pr WHERE pr.task_posting_id=tp.id) AS preparation\n       FROM app_career_task_postings tp JOIN app_career_postings p ON p.id=tp.posting_id\n       WHERE tp.owner=$1 AND tp.task_id=$2 ORDER BY tp.created_at, tp.id`,
       [owner, taskId],
     );
     return result.rows.map(row => ({
@@ -788,6 +791,317 @@ export class CareerStore {
       contacted: z.object({ contacted: z.coerce.boolean() }).parse(row).contacted,
       preparation: preparationSummary(row),
     }));
+  }
+
+  async listOwnerJdCorpus(
+    owner: string,
+    limit = CAREER_JD_CORPUS_LIMIT,
+    source: CareerJdCorpusSourceFilter = 'all',
+  ): Promise<CareerJdCorpusResponse> {
+    // Deduplicate while streaming rows so neither SQLite fetch nor snapshot history folding retains full history arrays.
+    const crawlRowSchema = z.object({ effective_observed_at: z.date(), contacted: z.coerce.boolean() });
+    const winners = new Map<string, { row: TaskPostingRow; hasJd: boolean; observedAt: Date; latestObservedAtMs: number; contacted: boolean; count: number }>();
+    const inboxProjectedFieldsSchema = z.object({
+      posting_id: z.string().min(1).max(200),
+      title: z.string().trim().min(1).max(200),
+      company: z.string().trim().min(1).max(200),
+      posting_url: z.url().nullable(),
+      jd_text: z.string().max(20000).nullable(),
+      observed_at_iso: z.iso.datetime(),
+    });
+    const inboxRowSchema = inboxProjectedFieldsSchema.extend({
+      id: z.uuid(),
+      snapshot_hash: z.string(),
+      manual_jd: z.string().nullable(),
+      updated_at: z.date(),
+    });
+    const inboxSnapshotRowSchema = inboxProjectedFieldsSchema.extend({
+      conversation_id: z.uuid(),
+      snapshot_hash: z.string(),
+      created_at: z.date(),
+    });
+    type InboxSnapshotMetadata = {
+      postingId: string;
+      title: string;
+      company: string;
+      postingUrl: string | null;
+      observedAt: string;
+    };
+    type InboxSnapshotCandidate = {
+      snapshot: InboxSnapshotMetadata;
+      snapshotHash: string;
+      observedAtMs: number;
+      createdAtMs: number;
+      jdText: string | null;
+    };
+    const isBetterSnapshot = (candidate: InboxSnapshotCandidate, best: InboxSnapshotCandidate | null) =>
+      !best
+      || candidate.observedAtMs > best.observedAtMs
+      || (candidate.observedAtMs === best.observedAtMs && (
+        candidate.createdAtMs > best.createdAtMs
+        || (candidate.createdAtMs === best.createdAtMs && candidate.snapshotHash > best.snapshotHash)
+      ));
+    const historyByConversation = new Map<string, { latestObservedAtMs: number; bestValid: InboxSnapshotCandidate | null }>();
+    const [, tasks] = await Promise.all([
+      this.pool.each(
+        `SELECT tp.*, COALESCE(tp.observed_at, tp.created_at) AS effective_observed_at, ${contactedSql} AS contacted
+         FROM app_career_task_postings tp WHERE tp.owner = $1`,
+        [owner],
+        raw => {
+          const row = taskPostingRowSchema.parse(raw);
+          const { effective_observed_at: observedAt, contacted } = crawlRowSchema.parse(raw);
+          const hasJd = row.observed.jdText.trim().length > 0;
+          const previous = winners.get(row.posting_id);
+          if (!previous) {
+            winners.set(row.posting_id, { row, hasJd, observedAt, latestObservedAtMs: observedAt.getTime(), contacted, count: 1 });
+            return;
+          }
+          previous.count += 1;
+          previous.contacted ||= contacted;
+          previous.latestObservedAtMs = Math.max(previous.latestObservedAtMs, observedAt.getTime());
+          const newer = Number(hasJd) > Number(previous.hasJd)
+            || (hasJd === previous.hasJd && (observedAt.getTime() > previous.observedAt.getTime()
+              || (observedAt.getTime() === previous.observedAt.getTime() && row.id > previous.row.id)));
+          if (newer) {
+            previous.row = row;
+            previous.hasJd = hasJd;
+            previous.observedAt = observedAt;
+          }
+        },
+        () => winners.clear(),
+      ),
+      this.pool.query('SELECT COUNT(DISTINCT task_id) AS total FROM app_career_task_postings WHERE owner = $1', [owner]),
+      this.pool.each(
+        `SELECT h.conversation_id, h.snapshot_hash, h.created_at,
+                h.snapshot_json->>'postingId' AS posting_id,
+                h.snapshot_json->>'title' AS title,
+                h.snapshot_json->>'company' AS company,
+                h.snapshot_json->>'postingUrl' AS posting_url,
+                h.snapshot_json->>'jdText' AS jd_text,
+                h.snapshot_json->>'observedAt' AS observed_at_iso
+         FROM app_boss_conversation_snapshots h
+         JOIN app_boss_conversations c ON c.id = h.conversation_id
+         WHERE c.owner = $1`,
+        [owner],
+        raw => {
+          const row = inboxSnapshotRowSchema.parse(raw);
+          const createdAtMs = row.created_at.getTime();
+          const parsedObservedAt = Date.parse(row.observed_at_iso);
+          const observedAtMs = Number.isFinite(parsedObservedAt) ? parsedObservedAt : createdAtMs;
+          const jdText = row.jd_text?.trim() ? row.jd_text : null;
+          const existing = historyByConversation.get(row.conversation_id);
+          const latestObservedAtMs = existing ? Math.max(existing.latestObservedAtMs, observedAtMs) : observedAtMs;
+          let bestValid = existing?.bestValid ?? null;
+          if (jdText !== null) {
+            const candidate: InboxSnapshotCandidate = {
+              snapshot: { postingId: row.posting_id, title: row.title, company: row.company, postingUrl: row.posting_url, observedAt: row.observed_at_iso },
+              snapshotHash: row.snapshot_hash,
+              observedAtMs,
+              createdAtMs,
+              jdText,
+            };
+            if (isBetterSnapshot(candidate, bestValid)) bestValid = candidate;
+          }
+          historyByConversation.set(row.conversation_id, { latestObservedAtMs, bestValid });
+        },
+        () => historyByConversation.clear(),
+      ),
+    ]);
+    const byPosting = new Map<string, { item: CareerJdCorpusItem; hasJd: boolean; validObservedMs: number; latestObservedMs: number }>();
+    for (const { row, hasJd, observedAt, latestObservedAtMs, contacted, count } of winners.values()) {
+      const { sitePostingId, title, company, location, salaryRaw, url, jdText } = row.observed;
+      byPosting.set(sitePostingId, {
+        hasJd,
+        validObservedMs: observedAt.getTime(),
+        latestObservedMs: latestObservedAtMs,
+        item: {
+          id: row.posting_id, source: 'crawl_task', sitePostingId, taskId: row.task_id,
+          taskPostingId: row.id, conversationId: null, taskCount: count, title, company,
+          location, salaryRaw, salary: row.decision.salary, url, jdText,
+          jdOrigin: hasJd ? 'crawled' : 'missing', inboxJd: null, disposition: row.disposition,
+          contacted, observedAt: observedAt.toISOString(),
+        },
+      });
+    }
+    const inboxWinners = new Map<string, {
+      id: string;
+      snapshot: InboxSnapshotMetadata;
+      jdText: string;
+      jdOrigin: 'inbox_snapshot' | 'inbox_manual' | 'missing';
+      hasJd: boolean;
+      observedAtMs: number;
+      latestObservedAtMs: number;
+      updatedAtMs: number;
+    }>();
+    await this.pool.each(
+      `SELECT id, snapshot_hash, manual_jd, updated_at,
+              snapshot_json->>'postingId' AS posting_id,
+              snapshot_json->>'title' AS title,
+              snapshot_json->>'company' AS company,
+              snapshot_json->>'postingUrl' AS posting_url,
+              snapshot_json->>'jdText' AS jd_text,
+              snapshot_json->>'observedAt' AS observed_at_iso
+       FROM app_boss_conversations WHERE owner = $1 ORDER BY updated_at DESC, id DESC`,
+      [owner],
+      raw => {
+        const row = inboxRowSchema.parse(raw);
+        const updatedAtMs = row.updated_at.getTime();
+        const parsedCurrentObserved = Date.parse(row.observed_at_iso);
+        const currentSnapshot: InboxSnapshotMetadata = {
+          postingId: row.posting_id,
+          title: row.title,
+          company: row.company,
+          postingUrl: row.posting_url,
+          observedAt: row.observed_at_iso,
+        };
+        const currentCandidate: InboxSnapshotCandidate = {
+          snapshot: currentSnapshot,
+          snapshotHash: row.snapshot_hash,
+          observedAtMs: Number.isFinite(parsedCurrentObserved) ? parsedCurrentObserved : updatedAtMs,
+          createdAtMs: updatedAtMs,
+          jdText: row.jd_text?.trim() ? row.jd_text : null,
+        };
+        const history = historyByConversation.get(row.id);
+        const convLatestObservedMs = history ? Math.max(currentCandidate.observedAtMs, history.latestObservedAtMs) : currentCandidate.observedAtMs;
+        let bestSnapshot = history?.bestValid ?? null;
+        if (currentCandidate.jdText !== null && isBetterSnapshot(currentCandidate, bestSnapshot)) {
+          bestSnapshot = currentCandidate;
+        }
+        const snapshot = bestSnapshot ? bestSnapshot.snapshot : currentSnapshot;
+        const manualJd = row.manual_jd?.trim() ? row.manual_jd : null;
+        const jdText = bestSnapshot ? bestSnapshot.jdText! : (manualJd ?? '');
+        const jdOrigin = bestSnapshot ? 'inbox_snapshot' : manualJd ? 'inbox_manual' : 'missing';
+        const hasJd = jdOrigin !== 'missing';
+        const observedAtMs = bestSnapshot ? bestSnapshot.observedAtMs : currentCandidate.observedAtMs;
+        const previous = inboxWinners.get(snapshot.postingId);
+        const latestObservedAtMs = previous ? Math.max(previous.latestObservedAtMs, convLatestObservedMs) : convLatestObservedMs;
+        const newer = !previous
+          || Number(hasJd) > Number(previous.hasJd)
+          || (hasJd === previous.hasJd && (
+            observedAtMs > previous.observedAtMs
+            || (observedAtMs === previous.observedAtMs && (
+              updatedAtMs > previous.updatedAtMs
+              || (updatedAtMs === previous.updatedAtMs && row.id > previous.id)
+            ))
+          ));
+        if (newer) {
+          inboxWinners.set(snapshot.postingId, { id: row.id, snapshot, jdText, jdOrigin, hasJd, observedAtMs, latestObservedAtMs, updatedAtMs });
+        } else if (previous) {
+          previous.latestObservedAtMs = latestObservedAtMs;
+        }
+      },
+      () => inboxWinners.clear(),
+    );
+    const inboxEntries = new Map<string, { item: CareerJdCorpusItem; latestObservedMs: number }>();
+    for (const winner of inboxWinners.values()) {
+      const inboxUrl = winner.snapshot.postingUrl && winner.snapshot.postingUrl.length <= 500 ? winner.snapshot.postingUrl : null;
+      const inboxJd = {
+        conversationId: winner.id,
+        title: winner.snapshot.title,
+        company: winner.snapshot.company,
+        url: inboxUrl,
+        jdText: winner.jdText,
+        jdOrigin: winner.jdOrigin,
+        observedAt: winner.snapshot.observedAt,
+      };
+      const existingEntry = byPosting.get(winner.snapshot.postingId);
+      if (source === 'boss_inbox') {
+        inboxEntries.set(winner.snapshot.postingId, {
+          latestObservedMs: winner.latestObservedAtMs,
+          item: {
+            ...(existingEntry
+              ? {
+                id: existingEntry.item.id,
+                taskId: existingEntry.item.taskId,
+                taskPostingId: existingEntry.item.taskPostingId,
+                taskCount: existingEntry.item.taskCount,
+                location: existingEntry.item.location,
+                salaryRaw: existingEntry.item.salaryRaw,
+                salary: existingEntry.item.salary,
+                disposition: existingEntry.item.disposition,
+              }
+              : {
+                id: `inbox:${winner.id}`,
+                taskId: null,
+                taskPostingId: null,
+                taskCount: 0,
+                location: '',
+                salaryRaw: '',
+                salary: null,
+                disposition: null,
+              }),
+            source: 'boss_inbox',
+            sitePostingId: winner.snapshot.postingId,
+            conversationId: winner.id,
+            title: winner.snapshot.title,
+            company: winner.snapshot.company,
+            url: inboxUrl,
+            jdText: winner.jdText,
+            jdOrigin: winner.jdOrigin,
+            inboxJd,
+            contacted: true,
+            observedAt: winner.snapshot.observedAt,
+          },
+        });
+        continue;
+      }
+      if (source === 'crawl_task') {
+        if (!existingEntry) continue;
+        existingEntry.item.contacted = true;
+        existingEntry.item.conversationId = winner.id;
+        continue;
+      }
+      if (existingEntry) {
+        existingEntry.latestObservedMs = Math.max(existingEntry.latestObservedMs, winner.latestObservedAtMs);
+        const existing = existingEntry.item;
+        existing.contacted = true;
+        existing.conversationId = winner.id;
+        existing.inboxJd = inboxJd;
+        const inboxWins =
+          Number(winner.hasJd) > Number(existingEntry.hasJd)
+          || (winner.hasJd === existingEntry.hasJd && winner.observedAtMs > existingEntry.validObservedMs);
+        if (inboxWins) {
+          existingEntry.hasJd = winner.hasJd;
+          existingEntry.validObservedMs = winner.observedAtMs;
+          existing.title = inboxJd.title;
+          existing.company = inboxJd.company;
+          existing.url = inboxJd.url;
+          existing.jdText = inboxJd.jdText;
+          existing.jdOrigin = inboxJd.jdOrigin;
+          existing.observedAt = inboxJd.observedAt;
+        }
+        continue;
+      }
+      byPosting.set(winner.snapshot.postingId, {
+        hasJd: winner.hasJd,
+        validObservedMs: winner.observedAtMs,
+        latestObservedMs: winner.latestObservedAtMs,
+        item: {
+          id: `inbox:${winner.id}`, source: 'boss_inbox', sitePostingId: winner.snapshot.postingId,
+          taskId: null, taskPostingId: null, conversationId: winner.id, taskCount: 0,
+          title: winner.snapshot.title, company: winner.snapshot.company, location: '', salaryRaw: '', salary: null,
+          url: inboxUrl,
+          jdText: winner.jdText, jdOrigin: winner.jdOrigin, inboxJd, disposition: null, contacted: true,
+          observedAt: winner.snapshot.observedAt,
+        },
+      });
+    }
+    const sourceEntries = source === 'boss_inbox' ? inboxEntries.values() : byPosting.values();
+    const all = [...sourceEntries]
+      .sort((a, b) => b.latestObservedMs - a.latestObservedMs || b.item.id.localeCompare(a.item.id))
+      .map(entry => entry.item);
+    const items = all.slice(0, limit);
+    const crawlPostingCount = items.filter(item => item.source === 'crawl_task').length;
+    return careerJdCorpusResponseSchema.parse({
+      items,
+      stats: {
+        totalUniquePostings: all.length, returnedPostings: items.length, truncated: all.length > limit,
+        crawlTaskCount: z.object({ total: z.number() }).parse(tasks.rows[0]).total,
+        crawlPostingCount, inboxPostingCount: items.length - crawlPostingCount,
+        withJdCount: items.filter(item => item.jdText.trim()).length,
+        uniqueCompanies: new Set(items.map(item => item.company.normalize('NFKC').trim().toLowerCase())).size,
+      },
+    });
   }
 
   async getTaskPosting(owner: string, id: string) {

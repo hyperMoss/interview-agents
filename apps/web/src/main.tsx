@@ -1,3 +1,4 @@
+import { preparationInputSchema } from '../../../packages/contracts/src/preparation';
 import React, { useEffect, useRef, useState } from 'react';
 import '@astryxdesign/core/reset.css';
 import '@astryxdesign/core/astryx.css';
@@ -47,10 +48,15 @@ const client = new QueryClient({ defaultOptions: { queries: { retry: 1, refetchO
 const ResumeStudio = React.lazy(() => import('./resume-studio').then(module => ({ default: module.ResumeStudio })));
 const AlgorithmPanel = React.lazy(() => import('./algorithm-panel').then(module => ({ default: module.AlgorithmPanel })));
 
+const CareerJdInsightsPanel = React.lazy(() => import('./career-jd-insights-panel')
+  .then(module => ({ default: module.CareerJdInsightsPanel })));
+
 function App() {
   const cache = useQueryClient();
   const { route, navigate } = useWorkspaceRoute();
   const latestRoute = useRef(route); latestRoute.current = route;
+  const prevPageRef = useRef(route.page);
+  const consumedPreparationIdRef = useRef<string | null>(null);
   const selected = route.page === 'practice' ? route.sessionId : undefined;
   const [returnTo, setReturnTo] = useState<Route>({ page: 'practice' });
   const [intakeVersion, setIntakeVersion] = useState(0);
@@ -63,6 +69,14 @@ function App() {
   const [online, setOnline] = useState(navigator.onLine);
   useEffect(() => { const timer = window.setTimeout(() => setDebouncedSearch(historySearch), 250); return () => window.clearTimeout(timer); }, [historySearch]);
   useEffect(() => { const update = () => setOnline(navigator.onLine); window.addEventListener('online', update); window.addEventListener('offline', update); return () => { window.removeEventListener('online', update); window.removeEventListener('offline', update); }; }, []);
+  useEffect(() => {
+    if (route.page === 'preparation' && preparationRequest) {
+      consumedPreparationIdRef.current = preparationRequest.id;
+    } else if (prevPageRef.current === 'preparation' && route.page !== 'preparation') {
+      setPreparationRequest(null);
+    }
+    prevPageRef.current = route.page;
+  }, [route.page, preparationRequest]);
   const identity = useQuery({ queryKey: ['identity'], queryFn: api.identity });
   const status = interviewStatusSchema.safeParse(historyStatus);
   const history = useInfiniteQuery({
@@ -86,6 +100,16 @@ function App() {
       setPreparationRequest({id:crypto.randomUUID(),seed:{role:seed.role,jobDescription:seed.jobDescription,focus:seed.focus,candidateLevel:defaultPlanning.candidateLevel,round:defaultPlanning.round,roleType:defaultPlanning.roleType,roleFamily:defaultPlanning.roleFamily,questionCount:6}});
       navigate({page:'preparation'});
     }else{setIntakeVersion(value=>value+1);newPractice();}
+  }
+  function useJdForPreparation(title: string, jdText: string) {
+    const input = preparationInputSchema.safeParse({
+      role: title.trim(), jobDescription: jdText.trim(),
+      candidateLevel: defaultPlanning.candidateLevel, round: defaultPlanning.round,
+      roleType: defaultPlanning.roleType, roleFamily: defaultPlanning.roleFamily, questionCount: 6, focus: '',
+    });
+    if (!input.success) return;
+    setPreparationRequest({ id: crypto.randomUUID(), seed: { role: input.data.role, jobDescription: input.data.jobDescription } });
+    navigate({ page: 'preparation' });
   }
   function openUtility(page: 'model' | 'search' | 'bank' | 'data' | 'resumeLibrary') {
     if (!['model', 'search', 'data'].includes(route.page)) setReturnTo(route);
@@ -170,13 +194,16 @@ function App() {
         {selected && session.data ? <><Interview key={`${session.data.id}:${session.data.revision}`} session={session.data} connectionId={settings.data?.active?.id} searchConnectionId={searchSettings.data?.active?.id} onModelSettings={() => openUtility('model')} onSearchSettings={() => openUtility('search')} onRepeat={() => { writeSession('interview-intake', JSON.stringify({ ...session.data.input, step: 0 })); setIntakeVersion(value => value + 1); newPractice(); }} onUpdate={data => { cache.setQueryData(['session', data.id], data); invalidateHistory(); }} />
           <div className="record-actions"><ConfirmAction title="删除这场练习及简历资料？" description="同时删除服务端记录、派生数据、本机未提交答案及这场面试的复习笔记，无法撤回。独立保存的岗位档案保留。" okText="确认删除" cancelText="保留" disabled={remove.isPending} onConfirm={() => remove.mutateAsync(selected)}><Button label="删除此练习及简历资料" variant="destructive" isDisabled={remove.isPending} /></ConfirmAction>{remove.error ? <p role="alert">删除失败：{remove.error.message}</p> : null}</div></> : null}
       </> : null}
-      {route.page === 'preparation' ? <PreparationPanel key={preparationRequest?.id ?? 'stored'} seed={preparationRequest?.seed} onUse={usePreparation} onHistory={()=>navigate({page:'preparationHistory'})} onModelSettings={() => openUtility('model')} /> : null}
+      {route.page === 'preparation' ? <PreparationPanel key={preparationRequest?.id ?? 'stored'} seed={preparationRequest && consumedPreparationIdRef.current !== preparationRequest.id ? preparationRequest.seed : undefined} onUse={usePreparation} onHistory={()=>navigate({page:'preparationHistory'})} onModelSettings={() => openUtility('model')} /> : null}
       {route.page==='preparationHistory'?<PreparationHistoryPanel route={route} navigate={navigate} onModelSettings={()=>openUtility('model')} onUse={record=>{if(loadPreparationHistory(record)){setPreparationRequest({id:crypto.randomUUID(),seed:record.input});navigate({page:'preparation'});}else setNotice('载入未成功，请先检查本机存储，历史记录仍保留。');}}/>:null}
       {route.page === 'algorithm' ? <React.Suspense fallback={<p role="status">正在打开算法练习…</p>}><AlgorithmPanel key={algorithmRequest?.id ?? 'stored'} seed={algorithmRequest?.seed} initialView={route.view ?? 'hot100'} questionId={route.questionId} patternId={route.patternId} onNavigate={next => navigate({ page: 'algorithm', ...next })} /></React.Suspense> : null}
       {route.page === 'bank' ? <div className="utility-panel"><BankPanel onClose={() => navigate(returnTo)} onAlgorithmPractice={seed => { setAlgorithmRequest({ id: crypto.randomUUID(), seed }); navigate({ page: 'algorithm', view: 'patterns' }); }} /></div> : null}
       {['model', 'search', 'data'].includes(route.page) ? <div className="utility-panel"><TabList value={route.page} onChange={page => { if (page === 'model' || page === 'search' || page === 'data') navigate({ page }); }} hasDivider aria-label="设置模块"><Tab value="model" label="模型设置" /><Tab value="search" label="联网搜索" /><Tab value="data" label="本机数据" /></TabList>{route.page === 'model' ? <ModelPanel onClose={() => navigate(returnTo)} /> : route.page === 'search' ? <SearchPanel onClose={() => navigate(returnTo)} /> : <DataPanel />}</div> : null}
       {['resumeStudio', 'resumeLibrary'].includes(route.page) ? <React.Suspense fallback={<p role="status">正在打开简历库…</p>}><ResumeStudio route={route} navigate={navigate} onPractice={useResumeForPractice} onPreparation={useResumeForPreparation} /></React.Suspense> : null}
       {route.page === 'review' ? <ReviewPanel navigate={navigate} /> : null}
+      {route.page === 'jdInsights' ? <React.Suspense fallback={<p role="status">正在打开 JD 要求看榜…</p>}>
+        <CareerJdInsightsPanel navigate={navigate} onPreparation={useJdForPreparation} />
+      </React.Suspense> : null}
       {route.page === 'career' ? <CareerPanel route={route} navigate={navigate} openModelSettings={() => openUtility('model')} openResumeLibrary={() => openUtility('resumeLibrary')} onStrictPractice={useCareerPractice} /> : null}
       {route.page === 'bossInbox' ? <BossInboxPanel route={route} navigate={navigate} onUse={useBossConversation}/> : null}
       </div>

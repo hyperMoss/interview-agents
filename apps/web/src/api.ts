@@ -1,3 +1,4 @@
+import { careerJdCorpusResponseSchema, type CareerJdCorpusSourceFilter } from '../../../packages/contracts/src/career-insights';
 import { z } from 'zod';
 import {bossConversationSchema,bossConversationSummarySchema,bossConversationViewSchema,bossInboxJobSchema,bossInboxSnapshotSchema} from '../../../packages/contracts/src/boss-inbox';
 import { resumeDraftSchema, resumeDraftSummarySchema, type ResumeDocument } from '../../../packages/contracts/src/resume-document';
@@ -120,6 +121,8 @@ export const api = {
   openBossSession: (body: z.infer<typeof careerCancelSchema>) => request('/career/boss/session/open', sessionCommandSchema, { method: 'POST', body: JSON.stringify(body) }),
   checkBossSession: (body: z.infer<typeof careerCancelSchema>) => request('/career/boss/session/check', sessionCommandSchema, { method: 'POST', body: JSON.stringify(body) }),
   clearBossSession: (body: { requestId: string; confirmed: true }) => request('/career/boss/session', sessionCommandSchema, { method: 'DELETE', body: JSON.stringify(body) }),
+  careerJdCorpus: (source: CareerJdCorpusSourceFilter = 'all') =>
+    request(source === 'all' ? '/career/jd-corpus' : `/career/jd-corpus?source=${encodeURIComponent(source)}`, careerJdCorpusResponseSchema),
   careerTasks: () => request('/career/tasks', z.array(careerTaskViewSchema)),
   careerTask: (id: string) => request(`/career/tasks/${id}`, careerTaskViewSchema),
   reinspectCareerPosting: (taskId:string,postingId:string) => request(`/career/tasks/${taskId}/postings/${postingId}/reinspect`,z.object({workId:z.uuid()}),{method:'POST',body:JSON.stringify({requestId:crypto.randomUUID()})}),

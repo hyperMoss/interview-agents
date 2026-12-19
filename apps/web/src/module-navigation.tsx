@@ -10,7 +10,7 @@ type MenuGroup = { label: string; subtitle: string; items: { key: Page; label: s
 export const menuGroups: MenuGroup[] = [
   { label: '工作台', subtitle: '从这里开始', items: [{ key: 'home', label: '首页' }] },
   { label: '简历管理', subtitle: '第一步 · 整理简历', items: [{ key: 'resumeStudio', label: '简历库' }] },
-  { label: '求职管理', subtitle: '第二步 · 发现岗位与沟通', items: [{ key: 'career', label: 'BOSS 求职' }, { key: 'bossInbox', label: '已交换简历会话', hint: '可带入备题 & 面试' }] },
+  { label: '求职管理', subtitle: '第二步 · 发现岗位与沟通', items: [{ key: 'career', label: 'BOSS 求职' }, { key: 'jdInsights', label: 'JD 要求看榜', hint: '按岗位统计共性' }, { key: 'bossInbox', label: '已交换简历会话', hint: '可带入备题 & 面试' }] },
   { label: '面试中心', subtitle: '第三步 · 备题与练习', items: [{ key: 'practice', label: '面试准备' }, { key: 'preparation', label: 'JD 备题', hint: '支持从会话带入' }, { key: 'preparationHistory', label: '备题历史' }, { key: 'history', label: '面试历史' }, { key: 'review', label: '面试复习清单' }] },
   { label: '学习训练', subtitle: '第四步 · 持续训练', items: [{ key: 'algorithm', label: '算法练习' }, { key: 'bank', label: '题库' }] },
   { label: '系统设置', subtitle: '模型与本机数据', items: [{ key: 'model', label: '模型设置' }, { key: 'search', label: '联网搜索' }, { key: 'data', label: '本机数据与备份' }] },

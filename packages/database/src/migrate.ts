@@ -44,6 +44,13 @@ export async function migrateSqlite(url:string, role:'app'|'agent_runtime') {
         client.exec('BEGIN IMMEDIATE');
         inTx = true;
         for (const sql of selected) client.exec(sql);
+        if (role === 'app') {
+          const taskPostingColumns = z.array(z.object({ name: z.string() })).parse(client.prepare('PRAGMA table_info(app_career_task_postings)').all());
+          if (!taskPostingColumns.some(column => column.name === 'observed_at')) {
+            client.exec('ALTER TABLE app_career_task_postings ADD COLUMN observed_at text');
+            client.exec('UPDATE app_career_task_postings SET observed_at = created_at WHERE observed_at IS NULL');
+          }
+        }
         client.exec('COMMIT');
         inTx = false;
       } catch (error) {

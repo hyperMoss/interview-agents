@@ -65,6 +65,16 @@ export class Pool {
       const result=stmt.run(...args);return{rows:[],rowCount:Number(result.changes)};
     });
   }
+  async each(sql: string, params: readonly unknown[], onRow: (row: QueryResultRow) => void, onReset?: () => void): Promise<void> {
+    const args: SQLInputValue[]=[];
+    const statement=sql.replace(/\$(\d+)/g,(_,index:string)=>{args.push(value(params[Number(index)-1]));return '?';});
+    let attempt=0;
+    await retryBusy(async()=>{
+      if(attempt++>0)onReset?.();
+      const stmt=this.client.prepare(statement);
+      for(const raw of stmt.iterate(...args))onRow(decode(raw as QueryResultRow));
+    });
+  }
   async connect() { return new PoolClient(this); }
   async end() { this.client.close(); }
 }
