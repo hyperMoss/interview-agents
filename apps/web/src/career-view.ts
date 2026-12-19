@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import {
   CAREER_MAX_BATCH_ITEMS, careerAttachmentStateSchema, careerBatchStateSchema, careerConversationStateSchema, careerDispositionSchema,
-  careerPauseReasonSchema, careerReasonCodeSchema, type BossSessionView, type CareerBatchItemView, type CareerDecision,
+  careerPauseReasonSchema, careerReasonCodeSchema, type BossAutomationMode, type BossSessionView, type CareerBatchItemView, type CareerDecision,
   type CareerEvidence, type CareerTaskPostingView, type CareerTaskState,
 } from '../../../packages/contracts/src/career';
 import type { PersonalizedPreparation, PersonalizedQuestion } from '../../../packages/contracts/src/preparation';
@@ -37,6 +37,67 @@ export const pauseLabels: Record<CareerPauseReason, string> = {
   page_failures: '连续读取页面失败', browser_unavailable: '本机浏览器不可用', native_filter_unverified: '原生筛选未能确认生效',
   model_unavailable: '模型调用失败',
 };
+export const DEFAULT_UNPAUSE_AUTOMATION_MODE: BossAutomationMode = 'contact';
+export const automationModeOrder: BossAutomationMode[] = ['contact', 'search', 'manual', 'enabled', 'paused'];
+export const automationModeLabels: Record<BossAutomationMode, string> = {
+  contact: '搜索与仅立即沟通（推荐）',
+  search: '仅自动搜索预览',
+  manual: '仅手动登录与检查',
+  enabled: '完整投递配置门禁',
+  paused: '已暂停（严格停止）',
+};
+export const automationModeBadgeLabels: Record<BossAutomationMode, string> = {
+  paused: '自动化已暂停（不打开浏览器）',
+  manual: '仅手动登录与检查，搜索和投递已关闭',
+  search: '允许自动搜索，投递已关闭',
+  contact: '允许搜索与仅立即沟通，不追加消息或附件',
+  enabled: '已开启完整投递配置门禁（仍受审批与验证限制）',
+};
+export const automationModeDescriptions: Record<BossAutomationMode, string> = {
+  contact: '允许打开/检查会话、自动搜索以及已批准的「仅立即沟通」（使用 BOSS 站内自动招呼词），不追加消息或附件。',
+  search: '允许打开/检查会话与自动搜索预览；禁止发起沟通和发送简历附件。',
+  manual: '仅允许打开窗口手动登录、只读检查会话与手动同步已交换简历会话；禁止自动搜索和投递。',
+  enabled: '开启完整投递路径的配置门禁；实际外发仍受审批冻结、原生控件验证和附件身份校验限制。',
+  paused: '严格停止：拒绝打开/检查浏览器、搜索、同步与沟通任务；已保存记录仍可查看，仍可清除本机私有会话。',
+};
+
+export function automationModeBlocker(mode: BossAutomationMode | undefined): string {
+  if (mode === 'paused') return `BOSS 自动化当前已暂停；请先确认人工处理完风控，并在上方「本机 BOSS 会话」卡片解除暂停（推荐切换为「${automationModeLabels.contact}」）。`;
+  if (mode === 'manual') return '自动搜索和投递已关闭；当前仅允许手动登录、会话检查与只读会话同步。';
+  return '';
+}
+
+export function automationModeConfirmCopy(current: BossAutomationMode, target: BossAutomationMode): {
+  title: string;
+  description: string;
+  okText: string;
+  variant: 'primary' | 'destructive';
+} {
+  if (target === 'paused') {
+    return {
+      title: '确认立即暂停 BOSS 自动化？',
+      description: '将立即阻止打开/检查浏览器、自动搜索、会话同步与沟通任务，并阻止 Worker 继续领取相关队列项。已保存的岗位与会话记录保留，仍可清除本机私有会话。',
+      okText: '确认暂停自动化',
+      variant: 'destructive',
+    };
+  }
+  const label = automationModeLabels[target];
+  if (current === 'paused') {
+    return {
+      title: `确认解除暂停并切换为「${label}」？`,
+      description: `${automationModeDescriptions[target]} 此设置仅按当前浏览器身份保存在本机 SQLite，实时同步到 API 与 Worker，不修改 .env、不自动打开浏览器，也不绕过验证码或风控；请确认你已人工处理站点风控，此操作不代表平台风控已自动解除。`,
+      okText: '确认解除暂停并切换',
+      variant: 'primary',
+    };
+  }
+  return {
+    title: `确认切换为「${label}」？`,
+    description: `${automationModeDescriptions[target]} 此设置仅作用于当前浏览器身份并实时同步到 API 与 Worker，不修改 .env。`,
+    okText: '确认切换模式',
+    variant: 'primary',
+  };
+}
+
 export const sessionStateLabels: Record<BossSessionView['state'], string> = {
   absent: '未打开', starting: '正在启动', login_required: '需要登录', verification_required: '需要人机验证',
   ready: '已就绪', restricted: '站点受限', unavailable: '不可用', clearing: '正在清除',
@@ -137,7 +198,8 @@ export type ApprovalComposition = {
 /** UI affordances over server-owned dispositions. The API re-validates every item at approval. */
 export function approvalBlockers({ selected, greetings, resumeVersionId, session }: ApprovalComposition): string[] {
   const blockers: string[] = [];
-  if(session?.automationMode&&session.automationMode!=='enabled')blockers.push('自动投递未启用，不能批准外发。');
+  if (session?.automationMode === 'paused') blockers.push('BOSS 自动化已暂停，不能批准外发；请先确认风控已处理并切换自动化模式。');
+  else if (session?.automationMode && session.automationMode !== 'enabled') blockers.push('自动投递未启用，不能批准外发。');
   if (!selected.length) blockers.push('至少选择一个可投递岗位。');
   if (selected.length > CAREER_MAX_BATCH_ITEMS) blockers.push(`一批最多 ${CAREER_MAX_BATCH_ITEMS} 个岗位，当前选了 ${selected.length} 个。`);
   if (selected.some(posting => posting.decision.disposition !== 'eligible')) blockers.push('所选岗位里包含需复核或已排除的记录，只能批准可投递岗位。');
@@ -210,6 +272,13 @@ export function batchOutcome(batch: { state: CareerBatchState; items: CareerBatc
 
 export function sessionGuidance(session: BossSessionView) {
   const hostWindow = session.humanWindow === 'open';
+  if (session.automationMode === 'paused') {
+    return {
+      tone: 'blocked' as const,
+      hostWindow,
+      text: 'BOSS 自动化当前处于严格暂停状态，不会打开浏览器、检查会话或访问站点。确认已人工处理风控后，可在下方选择目标模式并确认解除暂停（无需修改 .env 或重启服务）。',
+    };
+  }
   switch (session.state) {
     case 'absent': return { tone: 'action' as const, hostWindow, text: '尚未打开本机 BOSS 会话。点“打开 BOSS 登录/验证”，在出现的本机浏览器窗口完成登录。' };
     case 'starting': return { tone: 'action' as const, hostWindow, text: '正在启动本机专用浏览器与私有会话目录，请稍候。' };

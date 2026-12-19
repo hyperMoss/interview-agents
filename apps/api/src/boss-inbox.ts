@@ -15,7 +15,8 @@ export class BossInboxService {
   }
   async sync(owner:string,requestId:string,mode:z.infer<typeof bossInboxSyncModeSchema>='current') {
     bossInboxSyncModeSchema.parse(mode);
-    if(this.config.BOSS_AUTOMATION==='paused')throw new ConflictException('BOSS 已暂停，请人工处理限制后再开启只读会话操作。');
+    const { mode: automationMode } = await this.career.effectiveAutomationMode(owner, this.config.BOSS_AUTOMATION);
+    if (automationMode === 'paused') throw new ConflictException('BOSS 自动化已暂停，请点击「管理 BOSS 专用窗口」前往 BOSS 求职页，确认风控已处理后解除暂停，再发起只读会话同步。');
     const previous=await this.database.pool.query("SELECT payload FROM app_career_work WHERE owner=$1 AND id=$2 AND kind='session' AND payload->>'syncConversation'=1",[owner,requestId]);
     if(previous.rows[0]){
       const prior=z.object({payload:z.object({inboxMode:bossInboxSyncModeSchema.default('current')})}).parse(previous.rows[0]);

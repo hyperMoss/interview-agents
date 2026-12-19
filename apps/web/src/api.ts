@@ -11,7 +11,7 @@ import { preparationRequestSchema, preparationResultSchema, savePreparationSchem
 import {preparationGenerateCommandSchema,preparationHistorySchema,preparationHistoryPageSchema,preparationHistoryRetrySchema} from '../../../packages/contracts/src/preparation-history';
 import { interviewHistoryPageSchema, type InterviewHistoryQuery } from '../../../packages/contracts/src/history';
 import {
-  bossSessionViewSchema, careerApprovalSchema, careerItemReconcileSchema, careerItemResumeAttachmentSchema, careerItemRetrySchema,
+  bossAutomationModeUpdateSchema, bossSessionViewSchema, careerApprovalSchema, careerItemReconcileSchema, careerItemResumeAttachmentSchema, careerItemRetrySchema,
   careerBatchViewSchema, careerCancelSchema, careerDeleteTaskSchema, careerPostingPatchSchema, careerResumeCommandSchema,
   careerContactRetrySchema, careerContactApprovalSchema, careerContactApprovalViewSchema, careerContactViewSchema, careerBindResumeSchema, careerRetryGenerationSchema, careerTaskCreateSchema, careerTaskPostingViewSchema, careerTaskViewSchema, resumeUploadSchema,
   resumeVersionListSchema, resumeVersionSaveSchema, resumeVersionSchema,
@@ -118,6 +118,8 @@ export const api = {
   resumeOriginal: (id: string) => download(`/resume-versions/${id}/original`, 'resume'),
   resumeDelete: (id: string, body: z.infer<typeof careerCancelSchema> & { confirmed: true }) => request(`/resume-versions/${id}`, resumeDeleteResultSchema, { method: 'DELETE', body: JSON.stringify(body) }),
   bossSession: () => request('/career/boss/session', bossSessionViewSchema),
+  updateBossAutomationMode: (body: z.infer<typeof bossAutomationModeUpdateSchema>) =>
+    request('/career/boss/session/automation-mode', bossSessionViewSchema, { method: 'PATCH', body: JSON.stringify(body) }),
   openBossSession: (body: z.infer<typeof careerCancelSchema>) => request('/career/boss/session/open', sessionCommandSchema, { method: 'POST', body: JSON.stringify(body) }),
   checkBossSession: (body: z.infer<typeof careerCancelSchema>) => request('/career/boss/session/check', sessionCommandSchema, { method: 'POST', body: JSON.stringify(body) }),
   clearBossSession: (body: { requestId: string; confirmed: true }) => request('/career/boss/session', sessionCommandSchema, { method: 'DELETE', body: JSON.stringify(body) }),

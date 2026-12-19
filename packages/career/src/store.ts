@@ -1,7 +1,7 @@
 import { CAREER_JD_CORPUS_LIMIT, careerJdCorpusResponseSchema, type CareerJdCorpusItem, type CareerJdCorpusResponse, type CareerJdCorpusSourceFilter } from '../../contracts/src/career-insights';
 import type { Pool, PoolClient } from "../../database/src/sqlite";
 import { z } from 'zod';
-import { CAREER_MAX_BATCH_ITEMS, careerContactRetrySchema, careerContactStateSchema, careerEffectEvidenceSchema, careerContactApprovalSchema, careerManualModelSourceSchema, careerDeliveryAttributionSchema, careerBatchStateSchema, careerConversationStateSchema, careerAttachmentStateSchema, careerDecisionSchema, careerGreetingSchema, careerMatchSchema, careerPauseReasonSchema, careerPolicySchema, careerTaskPhaseSchema, bossSessionStateSchema, bossEngineSchema, observedPostingSchema, type BossAutomationMode } from '../../contracts/src/career';
+import { CAREER_MAX_BATCH_ITEMS, bossAutomationModeSchema, careerContactRetrySchema, careerContactStateSchema, careerEffectEvidenceSchema, careerContactApprovalSchema, careerManualModelSourceSchema, careerDeliveryAttributionSchema, careerBatchStateSchema, careerConversationStateSchema, careerAttachmentStateSchema, careerDecisionSchema, careerGreetingSchema, careerMatchSchema, careerPauseReasonSchema, careerPolicySchema, careerTaskPhaseSchema, bossSessionStateSchema, bossEngineSchema, observedPostingSchema, type BossAutomationMode } from '../../contracts/src/career';
 import { personalizedPreparationSchema } from '../../contracts/src/preparation';
 import { approvalDigest, digest, matchReceiptWorkId, textSha256 } from './domain';
 import { autoPromoteReview } from './filters';
@@ -286,6 +286,48 @@ export class CareerStore {
   }
 
   // ---------- browser session ----------
+  async automationModeOverride(owner: string): Promise<BossAutomationMode | null> {
+    const result = await this.pool.query("SELECT mode FROM app_career_automation_settings WHERE owner=$1 AND site='boss'", [owner]);
+    return result.rows[0] ? bossAutomationModeSchema.parse(result.rows[0].mode) : null;
+  }
+
+  async effectiveAutomationMode(owner: string, envMode: BossAutomationMode): Promise<{ mode: BossAutomationMode; source: 'env' | 'override'; envMode: BossAutomationMode }> {
+    const override = await this.automationModeOverride(owner);
+    return override !== null ? { mode: override, source: 'override', envMode } : { mode: envMode, source: 'env', envMode };
+  }
+
+  async setAutomationMode(owner: string, mode: BossAutomationMode): Promise<BossAutomationMode> {
+    const result = await this.pool.query(
+      "INSERT INTO app_career_automation_settings(owner,site,mode,updated_at) VALUES($1,'boss',$2,(strftime('%Y-%m-%dT%H:%M:%f000Z','now'))) ON CONFLICT(owner,site) DO UPDATE SET mode=EXCLUDED.mode, updated_at=(strftime('%Y-%m-%dT%H:%M:%f000Z','now')) RETURNING mode",
+      [owner, mode],
+    );
+    return bossAutomationModeSchema.parse(result.rows[0]?.mode);
+  }
+
+  async setAutomationModeCommand(owner: string, requestId: string, mode: BossAutomationMode): Promise<BossAutomationMode> {
+    const requestHash = digest({ kind: 'set-automation-mode', mode });
+    return this.tx(async client => {
+      const existing = await client.query('SELECT kind, request_hash, result_id FROM app_career_commands WHERE owner=$1 AND request_id=$2', [owner, requestId]);
+      if (existing.rows[0]) {
+        const command = z.object({ kind: z.string(), request_hash: z.string(), result_id: z.string().nullable() }).parse(existing.rows[0]);
+        if (command.kind !== 'set-automation-mode' || command.request_hash !== requestHash) {
+          throw new CareerConflict('IDEMPOTENCY_CONFLICT', '模式切换请求标识与原参数不一致。');
+        }
+        const current = await client.query("SELECT mode FROM app_career_automation_settings WHERE owner=$1 AND site='boss'", [owner]);
+        return current.rows[0] ? bossAutomationModeSchema.parse(current.rows[0].mode) : mode;
+      }
+      const saved = await client.query(
+        "INSERT INTO app_career_automation_settings(owner,site,mode,updated_at) VALUES($1,'boss',$2,(strftime('%Y-%m-%dT%H:%M:%f000Z','now'))) ON CONFLICT(owner,site) DO UPDATE SET mode=EXCLUDED.mode, updated_at=(strftime('%Y-%m-%dT%H:%M:%f000Z','now')) RETURNING mode",
+        [owner, mode],
+      );
+      await client.query(
+        'INSERT INTO app_career_commands(owner,request_id,kind,request_hash,result_id,revision) VALUES($1,$2,$3,$4,$5,$6)',
+        [owner, requestId, 'set-automation-mode', requestHash, null, 0],
+      );
+      return bossAutomationModeSchema.parse(saved.rows[0]?.mode);
+    });
+  }
+
   async session(owner: string) {
     const result = await this.pool.query("SELECT * FROM app_career_browser_sessions WHERE owner=$1 AND site='boss'", [owner]);
     return result.rows[0] ? sessionRowSchema.parse(result.rows[0]) : null;
@@ -1485,7 +1527,7 @@ export class CareerStore {
 
   async claimWork(kinds: WorkRow['kind'][], leaseSeconds = 120, mode: BossAutomationMode = 'enabled') {
     const result = await this.pool.query(
-      "UPDATE app_career_work SET status='processing', attempts=attempts+1, lease_generation=lease_generation+1,\n         lease_until=strftime('%Y-%m-%dT%H:%M:%f000Z','now',$2 || ' seconds'), updated_at=(strftime('%Y-%m-%dT%H:%M:%f000Z','now'))\n       WHERE id=(SELECT id FROM app_career_work WHERE ((status='queued' AND (lease_until IS NULL OR lease_until<=(strftime('%Y-%m-%dT%H:%M:%f000Z','now')))) OR (status='processing' AND lease_until<(strftime('%Y-%m-%dT%H:%M:%f000Z','now')))) AND kind IN (SELECT value FROM json_each($1)) AND ($3='enabled' OR kind IN ('preparation','purge') OR (kind='scan' AND $3 IN ('search','contact')) OR (kind='delivery' AND $3='contact' AND payload->>'action'='site_preset') OR (kind='session' AND (payload->>'action'='clear' OR ($3 IN ('manual','search','contact') AND payload->>'action' IN ('open','check')))))\n         ORDER BY created_at LIMIT 1) RETURNING *",
+      "UPDATE app_career_work SET status='processing', attempts=attempts+1, lease_generation=lease_generation+1,\n         lease_until=strftime('%Y-%m-%dT%H:%M:%f000Z','now',$2 || ' seconds'), updated_at=(strftime('%Y-%m-%dT%H:%M:%f000Z','now'))\n       WHERE id=(SELECT w.id FROM app_career_work w LEFT JOIN app_career_automation_settings s ON s.owner=w.owner AND s.site='boss' WHERE ((w.status='queued' AND (w.lease_until IS NULL OR w.lease_until<=(strftime('%Y-%m-%dT%H:%M:%f000Z','now')))) OR (w.status='processing' AND w.lease_until<(strftime('%Y-%m-%dT%H:%M:%f000Z','now')))) AND w.kind IN (SELECT value FROM json_each($1)) AND (COALESCE(s.mode, $3)='enabled' OR w.kind IN ('preparation','purge') OR (w.kind='scan' AND COALESCE(s.mode, $3) IN ('search','contact')) OR (w.kind='delivery' AND COALESCE(s.mode, $3)='contact' AND w.payload->>'action'='site_preset') OR (w.kind='session' AND (w.payload->>'action'='clear' OR (COALESCE(s.mode, $3) IN ('manual','search','contact') AND w.payload->>'action' IN ('open','check') AND (w.payload->>'inspectCompanyPostingId' IS NULL OR COALESCE(s.mode, $3) IN ('search','contact'))))))\n         ORDER BY w.created_at LIMIT 1) RETURNING *",
       [kinds, String(leaseSeconds), mode],
     );
     return result.rows[0] ? workRowSchema.parse(result.rows[0]) : null;

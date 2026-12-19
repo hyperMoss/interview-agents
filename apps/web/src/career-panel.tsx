@@ -18,7 +18,7 @@ import { ConfirmAction } from './ui/confirm-action';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   CAREER_MAX_BATCH_ITEMS, CAREER_MAX_POSTINGS, careerApprovalSchema, careerPostingPatchSchema, careerTaskCreateSchema,
-  type BossSessionView, type CareerBatchItemView, type CareerTaskPostingView, type CareerTaskState, type CareerTaskView,
+  type BossAutomationMode, type BossSessionView, type CareerBatchItemView, type CareerTaskPostingView, type CareerTaskState, type CareerTaskView,
 } from '../../../packages/contracts/src/career';
 import { CAREER_DEFAULT_CITY, findBossCity, searchBossCities } from '../../../packages/contracts/src/career-cities';
 import { personalizedPreparationPatchSchema, type PersonalizedQuestion } from '../../../packages/contracts/src/preparation';
@@ -32,10 +32,11 @@ import {
 } from './career-match-radar';
 import { CareerMatchRadarChart } from './career-match-radar-chart';
 import {
-  actionLabels, approvalBlockers, approvalItems, approvalWarnings, attachmentStateLabels, batchItemActions, batchOutcome, batchStateLabels,
-  canApprovePosting, conversationStateLabels, dispositionLabels, engineLabels, fieldLabels, formatSalary, gapBasisLabel, greetingProblem, groupPostings,
-  matchCoverage, pauseLabels, phaseLabels, postingGroup, preparationStatusLabels, preparationSummary, purposeLabels, reasonLabels, sessionGuidance,
-  sessionStateLabels, shortHash, taskPauseRequiresSessionReady, taskWarning, type BatchItemAction, type CareerDisposition,
+  actionLabels, approvalBlockers, approvalItems, approvalWarnings, attachmentStateLabels, automationModeBadgeLabels, automationModeBlocker,
+  automationModeConfirmCopy, automationModeDescriptions, automationModeLabels, automationModeOrder, batchItemActions, batchOutcome, batchStateLabels,
+  canApprovePosting, conversationStateLabels, DEFAULT_UNPAUSE_AUTOMATION_MODE, dispositionLabels, engineLabels, fieldLabels, formatSalary, gapBasisLabel,
+  greetingProblem, groupPostings, matchCoverage, pauseLabels, phaseLabels, postingGroup, preparationStatusLabels, preparationSummary, purposeLabels,
+  reasonLabels, sessionGuidance, sessionStateLabels, shortHash, taskPauseRequiresSessionReady, taskWarning, type BatchItemAction, type CareerDisposition,
 } from './career-view';
 import { openResumeOriginal, saveBlob } from './resume-library';
 import type { Route } from './navigation';
@@ -144,11 +145,13 @@ function SessionActions({ session, busy }: { session: BossSessionView | undefine
   const open = useMutation({ mutationFn: () => api.openBossSession({ requestId: requestId() }), onSuccess: refresh, onError: (failure: Error) => setError(failure.message) });
   const check = useMutation({ mutationFn: () => api.checkBossSession({ requestId: requestId() }), onSuccess: refresh, onError: (failure: Error) => setError(failure.message) });
   const clear = useMutation({ mutationFn: () => api.clearBossSession({ requestId: requestId(), confirmed: true }), onSuccess: refresh, onError: (failure: Error) => setError(failure.message) });
+  useEffect(() => { setError(''); }, [session?.automationMode]);
+  const paused = session?.automationMode === 'paused';
   const pending = busy || open.isPending || check.isPending || clear.isPending;
   const affected = session?.affectedTaskIds.length ?? 0;
   return <div className="career-actions">
-    <Button variant="primary" isLoading={open.isPending} isDisabled={pending} onClick={() => { setError(''); open.mutate(); }} label={session?.state === 'ready' ? '重新打开并聚焦本机浏览器' : '打开 BOSS 登录/验证'} />
-    <Button isLoading={check.isPending} isDisabled={pending} onClick={() => { setError(''); check.mutate(); }} label="我已完成，检查会话" />
+    <Button variant="primary" isLoading={open.isPending} isDisabled={pending || paused} onClick={() => { setError(''); open.mutate(); }} label={session?.state === 'ready' ? '重新打开并聚焦本机浏览器' : '打开 BOSS 登录/验证'} />
+    <Button isLoading={check.isPending} isDisabled={pending || paused} onClick={() => { setError(''); check.mutate(); }} label="我已完成，检查会话" />
     <ConfirmAction
       title="清除本机 BOSS 会话？"
       description={`会停止并关闭本应用拥有的浏览器、删除私有会话目录，并暂停${affected ? ` ${affected} 个` : '相关'}进行中的求职任务。下次需要重新登录。已发出的沟通或附件无法撤回。`}
@@ -159,16 +162,92 @@ function SessionActions({ session, busy }: { session: BossSessionView | undefine
   </div>;
 }
 
+const activeAutomationModeOrder = automationModeOrder.filter(mode => mode !== 'paused');
+const automationModeOptions = activeAutomationModeOrder.map(mode => ({ value: mode, label: automationModeLabels[mode] }));
+
+function AutomationModeControl({ session, busy = false }: { session: BossSessionView; busy?: boolean }) {
+  const cache = useQueryClient();
+  const currentMode = session.automationMode;
+  const [selectedMode, setSelectedMode] = useState<BossAutomationMode>(
+    currentMode && currentMode !== 'paused' ? currentMode : DEFAULT_UNPAUSE_AUTOMATION_MODE,
+  );
+  const [pendingConfirm, setPendingConfirm] = useState<{ current: BossAutomationMode; target: BossAutomationMode } | null>(null);
+  const [notice, setNotice] = useState('');
+  useEffect(() => {
+    if (!currentMode) return;
+    setSelectedMode(currentMode === 'paused' ? DEFAULT_UNPAUSE_AUTOMATION_MODE : currentMode);
+  }, [currentMode]);
+  const update = useMutation({
+    mutationFn: (mode: BossAutomationMode) =>
+      api.updateBossAutomationMode({ requestId: requestId(), mode, confirmed: true }),
+    onSuccess: next => {
+      setPendingConfirm(null);
+      cache.setQueryData(['career-session'], next);
+      void cache.invalidateQueries({ queryKey: ['career-session'] });
+      void cache.invalidateQueries({ queryKey: ['career-tasks'] });
+      void cache.invalidateQueries({ queryKey: ['career-task'] });
+      void cache.invalidateQueries({ queryKey: ['career-batch'] });
+      setNotice(next.automationMode ? `已切换为「${automationModeLabels[next.automationMode]}」，实时生效，无需重启。` : '');
+    },
+  });
+  if (!currentMode) return null;
+  const paused = currentMode === 'paused';
+  const pending = busy || update.isPending;
+  const primaryDisabled = pending || (!paused && selectedMode === currentMode);
+  const confirmPrimary = automationModeConfirmCopy(pendingConfirm?.current ?? currentMode, pendingConfirm?.target ?? selectedMode);
+  const confirmPause = automationModeConfirmCopy(pendingConfirm?.current ?? currentMode, 'paused');
+  const primaryLabel = paused ? `解除暂停并切换为「${automationModeLabels[selectedMode]}」` : '应用所选模式';
+  return <div className="career-mode-control">
+    <div className="career-mode-row">
+      <div className="career-mode-select">
+        <Selector
+          width="100%"
+          label="BOSS 自动化模式"
+          value={selectedMode}
+          isDisabled={pending}
+          options={automationModeOptions}
+          onChange={value => {
+            const next = activeAutomationModeOrder.find(item => item === value);
+            if (next) { setNotice(''); setSelectedMode(next); }
+          }}
+        />
+      </div>
+      <ConfirmAction
+        title={confirmPrimary.title}
+        description={confirmPrimary.description}
+        okText={confirmPrimary.okText}
+        cancelText="取消"
+        confirmVariant={confirmPrimary.variant}
+        disabled={primaryDisabled}
+        onConfirm={() => { setNotice(''); return update.mutateAsync(pendingConfirm?.target ?? selectedMode); }}
+      ><Button variant="primary" isLoading={update.isPending} isDisabled={primaryDisabled} onClick={() => setPendingConfirm({ current: currentMode, target: selectedMode })} label={primaryLabel} /></ConfirmAction>
+      {!paused ? <ConfirmAction
+        title={confirmPause.title}
+        description={confirmPause.description}
+        okText={confirmPause.okText}
+        cancelText="保留当前模式"
+        confirmVariant={confirmPause.variant}
+        disabled={pending}
+        onConfirm={() => { setNotice(''); return update.mutateAsync('paused'); }}
+      ><Button variant="destructive" isDisabled={pending} onClick={() => setPendingConfirm({ current: currentMode, target: 'paused' })} label="立即暂停自动化" /></ConfirmAction> : null}
+    </div>
+    <p className="career-muted">{automationModeDescriptions[selectedMode]}</p>
+    {session.automationModeSource === 'override' && session.envAutomationMode && session.envAutomationMode !== currentMode
+      ? <p className="career-muted">已保存当前浏览器身份的模式（实时生效，无需重启）；环境配置默认：{automationModeLabels[session.envAutomationMode]}。</p>
+      : null}
+    {notice ? <p role="status" className="career-muted">{notice}</p> : null}
+  </div>;
+}
+
 function BossSessionCard({ busy = false }: { busy?: boolean }) {
   const session = useSession();
   const current = session.data;
   const guidance = current ? sessionGuidance(current) : null;
+  const paused = current?.automationMode === 'paused';
   return <div className="career-card career-session" aria-labelledby="career-session-title">
     <div className="form-heading">
       <h2 id="career-session-title">本机 BOSS 会话</h2>
-      {current?.automationMode === 'contact' ? <Badge variant="blue" label="允许搜索与仅立即沟通，不追加消息或附件" /> : null}
-      {current?.automationMode === 'search' ? <Badge variant="blue" label="允许自动搜索，投递已关闭" /> : null}
-      {current?.automationMode === 'manual' ? <Badge variant="blue" label="仅手动登录与检查，搜索和投递已关闭" /> : null}
+      {current?.automationMode ? <Badge variant={paused ? 'warning' : 'blue'} label={automationModeBadgeLabels[current.automationMode]} /> : null}
       <span className="career-status-row">
         {current ? <Badge variant={current.state === 'ready' ? 'success' : current.state === 'absent' ? 'neutral' : 'warning'} label={sessionStateLabels[current.state]} /> : null}
         {current ? <Badge label={engineLabels[current.engine]} /> : null}
@@ -177,7 +256,8 @@ function BossSessionCard({ busy = false }: { busy?: boolean }) {
     </div>
     {session.isPending ? <div role="status" className="career-muted"><Spinner size="sm" /> 正在读取会话状态…</div> : null}
     {session.isError ? <Banner role="alert" status="error" title={`会话状态读取失败：${session.error.message}`} endContent={<Button onClick={() => void session.refetch()} label="重新读取" />} /> : null}
-    {guidance ? <p className={guidance.tone === 'blocked' ? 'error' : 'career-guidance'} role={guidance.tone === 'blocked' ? 'alert' : 'status'}>{guidance.text}</p> : null}
+    {paused && guidance ? <Banner role="alert" status="warning" title="BOSS 自动化当前处于严格暂停状态" description={guidance.text} /> : null}
+    {!paused && guidance ? <p className={guidance.tone === 'blocked' ? 'error' : 'career-guidance'} role={guidance.tone === 'blocked' ? 'alert' : 'status'}>{guidance.text}</p> : null}
     {current?.reason ? <p className="career-muted">站点/引擎说明：{current.reason}</p> : null}
     {current?.limitation ? <p className="career-muted">引擎限制：{current.limitation}</p> : null}
     {current ? <dl className="career-facts">
@@ -185,6 +265,7 @@ function BossSessionCard({ busy = false }: { busy?: boolean }) {
       <div><dt>会话代号</dt><dd>{current.generation}</dd></div>
       <div><dt>最近观测</dt><dd>{dateTime(current.updatedAt)}</dd></div>
     </dl> : null}
+    {current?.automationMode ? <AutomationModeControl session={current} busy={busy} /> : null}
     <SessionActions session={current} busy={busy} />
     <p className="storage-note">{ACCOUNT_NOTE} {SEND_NOTE}</p>
   </div>;
@@ -280,7 +361,7 @@ function CareerLanding({ navigate, openModelSettings, openResumeLibrary }: {
     create.mutate(parsed.data);
   }
   const blockers = [
-    session.data?.automationMode && !['enabled','contact','search'].includes(session.data.automationMode) ? '自动搜索和投递已关闭；当前只允许手动登录与检查。' : '',
+    automationModeBlocker(session.data?.automationMode),
     useAi && !active ? '还没有启用自带模型连接。BOSS 求职不使用演示模式。' : '',
     useAi && !versions.data?.length ? '简历库还没有版本，请先上传原始简历。' : useAi && !resumeVersionId ? '请选择本任务固定的简历版本。' : '',
     !roles.length && !customRoles.length ? '至少选择或添加一个岗位方向。' : '',
@@ -736,7 +817,7 @@ function SiteContactPanel({task,selected,session}:{task:CareerTaskView;selected:
     <p>只对你选定且已通过筛选的岗位点击一次“立即沟通”。文案使用 BOSS 站内设置，系统不额外输入消息或发送附件，无需简历或模型。</p>
     {!task.shortlistCount?<Banner role="alert" status="info" title={`当前没有可沟通岗位：${task.reviewCount} 个待复核，${task.excludedCount} 个已排除。先在待复核列表核对直招依据，通过后再勾选岗位。`}/>:null}
     {alreadyApproved?<p className="career-muted">所选岗位已有沟通记录，请核对下方状态，系统不会重复点击。</p>:null}
-    {!modeAllowed?<p className="career-muted">当前配置尚未开启仅沟通执行。</p>:null}
+    {!modeAllowed ? <p className="career-muted">{session?.automationMode === 'paused' ? `BOSS 自动化当前已暂停，请先在「本机 BOSS 会话」卡片解除暂停并切换为「${automationModeLabels.contact}」或「${automationModeLabels.enabled}」。` : '当前配置尚未开启仅沟通执行。'}</p> : null}
     {session?.state!=='ready'?<p className="career-muted">请先打开并检查本机 BOSS 会话。</p>:null}
     <ConfirmAction title={`确认仅对这 ${selected.length} 个岗位发起沟通？`} description={<div><p>将使用站内自动招呼词；不会额外发送消息或简历。</p><ul>{selected.map(posting=><li key={posting.id}>{posting.observed.company} · {posting.observed.title} · {posting.observed.salaryRaw}</li>)}</ul></div>} okText="确认仅立即沟通" cancelText="返回复核" onConfirm={()=>approve.mutateAsync()}>
       <Button variant="primary" isLoading={approve.isPending} isDisabled={blocked||approve.isPending||continuation.isPending} label={`确认所选 ${selected.length} 个岗位，仅立即沟通`} />
@@ -750,7 +831,7 @@ function SiteContactPanel({task,selected,session}:{task:CareerTaskView;selected:
     {continuation.isError?<Banner role="alert" status="error" title={continuation.error.message}/>:null}
     {retry.isError?<Banner role="alert" status="error" title={retry.error.message}/>:null}
     {records.isError?<Banner role="alert" status="error" title={records.error.message}/>:null}
-    <ul aria-label="站内沟通执行记录">{records.data?.map(record=><li key={record.id}><strong>{record.company} · {record.title}</strong> — {labels[record.state]}{record.reason?'（原因见下方记录）':''}{record.state==='failed'?<Button size="sm" isLoading={retry.isPending} isDisabled={continuation.isPending} onClick={()=>retry.mutate(record)} label="重试这条未点击的记录" />:null}{record.evidence.map((item,index)=><p key={index}>{item.summary}</p>)}</li>)}</ul>
+    <ul aria-label="站内沟通执行记录">{records.data?.map(record=><li key={record.id}><strong>{record.company} · {record.title}</strong> — {labels[record.state]}{record.reason?'（原因见下方记录）':''}{record.state==='failed'?<Button size="sm" isLoading={retry.isPending} isDisabled={!modeAllowed||continuation.isPending} onClick={()=>retry.mutate(record)} label="重试这条未点击的记录" />:null}{record.evidence.map((item,index)=><p key={index}>{item.summary}</p>)}</li>)}</ul>
     {records.data&&!records.data.length?<p className="career-muted">尚未批准任何沟通，当前不会点击站点按钮。</p>:null}
   </div>;
 }

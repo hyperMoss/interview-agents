@@ -274,12 +274,17 @@ export class CareerWorker {
     return pause;
   }
 
+  private async effectiveMode(owner: string) {
+    return (await this.store.effectiveAutomationMode(owner, this.config.BOSS_AUTOMATION)).mode;
+  }
+
   // ---------- scan ----------
   private async runScan(work: WorkRow) {
     if (!work.task_id) throw new Error('SCAN_TASK_MISSING');
     let task = await this.store.taskForWork(work.task_id);
     if (!task) return;
     if (task.status === 'cancelled' || task.status === 'paused' || task.status === 'failed') return;
+    if (!['enabled', 'contact', 'search'].includes(await this.effectiveMode(task.owner))) throw new CareerWorkRetry('SEARCH_MODE_DISABLED');
     if (task.phase === 'queued') task = (await this.store.setTaskState(task.id, { phase: advanceTaskPhase('queued', 'searching') })) ?? task;
     const pause = await this.requireReadySession(task.owner, task.id, null);
     if (pause) return;
@@ -298,6 +303,7 @@ export class CareerWorker {
         // The list read itself succeeded, so the page-failure streak is reset for this search.
         await this.store.recordPageFailure(task.id, true);
         for (const card of batch.cards) {
+          if (!['enabled', 'contact', 'search'].includes(await this.effectiveMode(task.owner))) throw new CareerWorkRetry('SEARCH_MODE_DISABLED');
           if (!card.sitePostingId || seen.has(card.sitePostingId)) continue;
           if (readCount >= CAREER_MAX_POSTINGS) break scan;
           // The exact evidence of the search that produced this card travels with it, so no posting is ever
@@ -354,6 +360,7 @@ export class CareerWorker {
           let match = null;
           let greeting = null;
           if (decision.disposition === 'eligible' && task.model_source?.connectionId) {
+            if (!['enabled', 'contact', 'search'].includes(await this.effectiveMode(task.owner))) throw new CareerWorkRetry('SEARCH_MODE_DISABLED');
             const matched = await this.matchPosting(task, observed, snapshotHash, work);
             // The source was deleted or this actor lost the work between reading the card and the
             // provider call: nothing is dispatched and no snapshot may revive the personal posting.
@@ -369,6 +376,7 @@ export class CareerWorker {
           if (committed === null) return;
         }
       }
+      if (!['enabled', 'contact', 'search'].includes(await this.effectiveMode(task.owner))) throw new CareerWorkRetry('SEARCH_MODE_DISABLED');
       // The search read proved which page this session now holds, so a stale unreadable state is replaced
       // by the session the work just used.
       await this.persistSession(task.owner, task.id, reconcileLatchedSession(await browser.inspectSession(), browser.latchedPause));
@@ -386,6 +394,7 @@ export class CareerWorker {
   }
 
   private async recordPageFailureAndPause(work: WorkRow, task: TaskRow, error: unknown) {
+    if (error instanceof CareerWorkRetry) throw error;
     if (isProofPause(error)) {
       await this.store.setTaskState(task.id, { status: 'paused', pauseReason: 'native_filter_unverified', pauseDetail: error instanceof Error ? error.message.slice(0, 300) : '' });
       return;
@@ -460,6 +469,7 @@ export class CareerWorker {
   private effectGuard(work: WorkRow): EffectGuard {
     return {
       stillAllowed: async () => {
+        if ((await this.effectiveMode(work.owner)) !== 'enabled') return false;
         if (!(await this.store.workStillOwned(work.id, work.lease_generation))) {
           if (await this.workLeaseStolen(work)) await this.browsers.get(work.owner)?.closeBrowser().catch(() => {});
           return false;
@@ -519,7 +529,7 @@ export class CareerWorker {
   }
 
   private async runPresetContact(work:WorkRow){
-    if(!['enabled','contact'].includes(this.config.BOSS_AUTOMATION))throw new CareerWorkRetry('CONTACT_MODE_DISABLED');
+    if(!['enabled','contact'].includes(await this.effectiveMode(work.owner)))throw new CareerWorkRetry('CONTACT_MODE_DISABLED');
     const payload=z.strictObject({action:z.literal('site_preset'),contactId:z.uuid()}).parse(work.payload);
     const contact=await this.store.contact(work.owner,payload.contactId);
     if(!contact||!['queued','dispatching'].includes(contact.state))return;
@@ -537,10 +547,12 @@ export class CareerWorker {
       }
       if(!(await this.admit(work,browser)))return;
       const paced=await this.waitForDeliveryPace(work,async()=>{
+        if(!['enabled','contact'].includes(await this.effectiveMode(work.owner)))return false;
         if(!(await this.store.workStillOwned(work.id,work.lease_generation)))return false;
         const [current,task,session]=await Promise.all([this.store.contact(work.owner,contact.id),this.store.taskForWork(contact.task_id),this.store.session(work.owner)]);
         return current?.state==='queued'&&task?.status==='active'&&session?.state==='ready'&&session.profile_generation===contact.session_generation&&session.account_marker===contact.account_marker;
       });
+      if(!['enabled','contact'].includes(await this.effectiveMode(work.owner)))throw new CareerWorkRetry('CONTACT_MODE_DISABLED');
       if(!(await this.admit(work,browser)))return;
       if(!paced||!(await this.store.beginContact(work,contact))){
         await this.store.settleContact(work,contact,{state:'failed',reason:'approval_session_changed',evidence:[{observedAt:new Date().toISOString(),url:contact.posting_snapshot.url,summary:'原批准的 BOSS 会话或账号已变化，未点击立即沟通。'}]});
@@ -555,6 +567,7 @@ export class CareerWorker {
       return;
     }
     const guard:EffectGuard={stillAllowed:async()=>{
+      if(!['enabled','contact'].includes(await this.effectiveMode(work.owner)))return false;
       if(!(await this.store.workStillOwned(work.id,work.lease_generation))){
         if(await this.workLeaseStolen(work))await this.browsers.get(work.owner)?.closeBrowser().catch(()=>{});
         return false;
@@ -585,7 +598,12 @@ export class CareerWorker {
 
     if (!work.batch_id || !work.batch_item_id) throw new Error('DELIVERY_TARGET_MISSING');
     const action = z.object({ action: z.enum(['deliver', 'reconcile', 'attachment']).default('deliver') }).parse(work.payload).action;
-    if (action === 'reconcile') { await this.runReconcile(work); return; }
+    if (action === 'reconcile') {
+      if ((await this.effectiveMode(work.owner)) !== 'enabled') throw new CareerWorkRetry('DELIVERY_MODE_DISABLED');
+      await this.runReconcile(work);
+      return;
+    }
+    if ((await this.effectiveMode(work.owner)) !== 'enabled') throw new CareerWorkRetry('DELIVERY_MODE_DISABLED');
     const batch = await this.store.batch(work.owner, work.batch_id);
     if (!batch) return;
     if (batch.state === 'cancelled') return;
@@ -607,6 +625,7 @@ export class CareerWorker {
     const needsOutbound = item.conversation_state === 'not_started' || (item.conversation_state === 'confirmed' && item.attachment_state === 'not_started');
     if (needsOutbound) {
       const paced = await this.waitForDeliveryPace(work, () => this.effectGuard(work).stillAllowed());
+      if ((await this.effectiveMode(work.owner)) !== 'enabled') throw new CareerWorkRetry('DELIVERY_MODE_DISABLED');
       if (!(await this.admit(work, browser)) || !paced) return;
     }
     let dispatched = false;
@@ -818,6 +837,7 @@ export class CareerWorker {
   // ---------- session and purge ----------
   private async runSession(work: WorkRow) {
     if(work.payload.syncConversation === true) {
+      if ((await this.effectiveMode(work.owner)) === 'paused') throw new CareerWorkRetry('AUTOMATION_PAUSED');
       const prior=await this.store.session(work.owner);
       if(!prior||prior.profile_generation!==work.payload.sessionGeneration)throw new Error('会话代际已变化，请重新检查并发起同步。');
       const browser=await this.browserFor(work.owner);
@@ -829,6 +849,7 @@ export class CareerWorker {
       const {BossInboxStore}=await import('../../../packages/career/src/inbox');
       const inbox=new BossInboxStore(this.database.pool);
       const guard={stillAllowed:async()=>{
+        if((await this.effectiveMode(work.owner))==='paused')return false;
         if(!await this.store.workStillOwned(work.id,work.lease_generation))return false;
         const latest=await this.store.session(work.owner);
         return latest?.profile_generation===session.profile_generation&&latest.state==='ready';
@@ -857,6 +878,7 @@ export class CareerWorker {
       await this.store.bumpSessionGeneration(work.owner);
       return;
     }
+    if ((await this.effectiveMode(work.owner)) === 'paused') throw new CareerWorkRetry('AUTOMATION_PAUSED');
     // Only the owner's standalone explicit check may lift a latched pause; auxiliary inspect/capture
     // actions and automated readiness checks use read-only `inspectSession` and keep any latch intact.
     const explicitSessionCheck = action === 'check' && !inspectCompanyPostingId && !inspectResumeName && !captureControls;
@@ -869,7 +891,7 @@ export class CareerWorker {
     if (browser.ownsProfile) browser.assertOwned();
     await this.persistSession(work.owner, work.task_id, observed);
     if(inspectCompanyPostingId){
-      if(!['enabled','contact','search'].includes(this.config.BOSS_AUTOMATION))throw new BrowserUnavailable('SITE_PROOF_UNVERIFIED','当前模式不允许重读岗位。');
+      if(!['enabled','contact','search'].includes(await this.effectiveMode(work.owner)))throw new CareerWorkRetry('SEARCH_MODE_DISABLED');
       const posting=await this.store.getTaskPosting(work.owner,inspectCompanyPostingId);
       if(!posting||posting.task_id!==work.task_id)throw new Error('POSTING_NOT_FOUND');
       const task=await this.store.taskForWork(posting.task_id);
@@ -886,13 +908,17 @@ export class CareerWorker {
       await this.persistSession(work.owner,task.id,reconcileLatchedSession(await browser.inspectSession(), browser.latchedPause));
     }
     if(inspectResumeName){
+      if((await this.effectiveMode(work.owner))==='paused')throw new CareerWorkRetry('AUTOMATION_PAUSED');
       if(observed.state!=='ready')throw new BrowserUnavailable('SESSION_PAGE_NOT_READY','登录未就绪，未打开简历页。');
       const evidence=await browser.observeSiteResume(inspectResumeName);
       await this.persistSession(work.owner,work.task_id,reconcileLatchedSession(await browser.inspectSession(), browser.latchedPause));
       const directory=join(careerDataDir(this.config),'observations',digest(work.owner).slice(0,32));
       await mkdir(directory,{recursive:true,mode:0o700});await writeFile(join(directory,'resume-controls.json'),JSON.stringify(evidence,null,2),{mode:0o600});
     }
-    if(captureControls){const evidence=await browser.observeControls();const directory=join(careerDataDir(this.config),'observations',digest(work.owner).slice(0,32));await mkdir(directory,{recursive:true,mode:0o700});await writeFile(join(directory,'controls.json'),JSON.stringify(evidence,null,2),{mode:0o600});}
+    if(captureControls){
+      if((await this.effectiveMode(work.owner))==='paused')throw new CareerWorkRetry('AUTOMATION_PAUSED');
+      const evidence=await browser.observeControls();const directory=join(careerDataDir(this.config),'observations',digest(work.owner).slice(0,32));await mkdir(directory,{recursive:true,mode:0o700});await writeFile(join(directory,'controls.json'),JSON.stringify(evidence,null,2),{mode:0o600});
+    }
   }
 
   private async runPurge(work: WorkRow) {

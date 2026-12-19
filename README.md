@@ -102,7 +102,7 @@ API 健康检查地址为 `http://localhost:3000/api/v1/health`。请使用 `pnp
 - 当前继续控制器运行在页面中，关闭页面会停止后续提交，已排队动作仍由 Worker 执行并记录。
 - 登录验证、站点限制或页面异常会阻止后续动作。Patchright 不保证避免平台风控，也不会绕过验证码或访问限制。
 
-默认配置 `BOSS_AUTOMATION=paused`，不会打开或检查 BOSS。按实际使用范围显式选择模式后，需要重启 API 和 Worker：
+默认配置 `BOSS_AUTOMATION=paused`，不会打开或检查 BOSS。也可以直接在页面 **BOSS 求职 → 本机 BOSS 会话** 卡片经二次确认切换或解除暂停（按当前浏览器身份保存在本机 SQLite，实时同步到 API 与 Worker，无需修改 `.env` 或重启服务；不绕过站点风控或验证）。若通过 `.env` 显式修改 `BOSS_AUTOMATION`，需要重启 API 和 Worker：
 
 | 模式 | 范围 |
 | --- | --- |
